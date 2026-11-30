@@ -10,6 +10,16 @@ static void capture_set_failure(struct dev_context *devc,
 	devc->capture_error = reason;
 }
 
+/* Stop cleanup must not hide the failure that caused Stop (for example a
+ * first-data timeout); the log keeps both. A lost device still wins. */
+static void capture_set_cleanup_failure(struct dev_context *devc,
+	const char *status, const char *reason)
+{
+	if (!g_strcmp0(devc->capture_status, "running") ||
+			!g_strcmp0(status, "disconnected"))
+		capture_set_failure(devc, status, reason);
+}
+
 static void capture_finish_status(struct dev_context *devc)
 {
 #if defined(_WIN32) && DLA_WCH_WORKER

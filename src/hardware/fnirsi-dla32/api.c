@@ -24,6 +24,7 @@
 #include "libsigrok-internal.h"
 #include "protocol.h"
 #include "discovery.h"
+#include "drain-policy.h"
 
 #define LOG_PREFIX "fnirsi-dla32"
 #define NUM_TRANSFERS 8
@@ -1351,14 +1352,24 @@ static int read_samples_sync(const struct sr_dev_inst *sdi, uint8_t *buffer,
 	return ret;
 }
 
+static int drain_read(void *opaque, uint8_t *buffer, int length, int *count)
+{
+	int ret = read_samples_sync(opaque, buffer, length, count, 20);
+	return ret == LIBUSB_SUCCESS || ret == LIBUSB_ERROR_TIMEOUT ? 0 : ret;
+}
+
+static int64_t drain_now(void *opaque)
+{
+	(void)opaque;
+	return g_get_monotonic_time();
+}
+
 static void drain_stopped_endpoint(const struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc = sdi->priv;
+	struct dla_drain_result result;
 	uint8_t *buffer;
-	uint64_t total = 0;
-	int64_t deadline;
-	unsigned int empty = 0;
-	int count, length, ret;
+	int ret;
 
 #ifdef _WIN32
 	if (devc->use_wch && has_wch_stop_ownership(devc)) {
@@ -1368,33 +1379,22 @@ static void drain_stopped_endpoint(const struct sr_dev_inst *sdi)
 #endif
 	buffer = g_try_malloc(TRANSFER_SIZE);
 	if (!buffer) {
-		sr_warn("Cannot allocate the post-stop drain buffer.");
+		sr_err("Cannot allocate the post-stop drain buffer.");
+		capture_set_cleanup_failure(devc, "error", "Capture cleanup failed: cannot allocate the post-stop drain buffer.");
 		return;
 	}
-	deadline = g_get_monotonic_time() + STOP_DRAIN_USEC;
-	while (empty < STOP_EMPTY_READS && total < STOP_DRAIN_BYTES &&
-			g_get_monotonic_time() < deadline) {
-		length = MIN((uint64_t)TRANSFER_SIZE, STOP_DRAIN_BYTES - total);
-		count = 0;
-		ret = read_samples_sync(sdi, buffer, length, &count, 20);
-		if (ret != LIBUSB_SUCCESS && ret != LIBUSB_ERROR_TIMEOUT) {
-			sr_warn("Post-stop drain failed: %s.", libusb_error_name(ret));
-			break;
-		}
-		if (!count) {
-			empty++;
-			continue;
-		}
-		empty = 0;
-		if (count > 0)
-			total += count;
+	ret = dla_drain_endpoint((void *)sdi, buffer, TRANSFER_SIZE, STOP_DRAIN_BYTES,
+		g_get_monotonic_time() + STOP_DRAIN_USEC, STOP_EMPTY_READS,
+		drain_read, drain_now, &result);
+	if (ret) {
+		sr_err("Post-stop endpoint did not become quiet after %" PRIu64
+			" bytes within the drain bound (read error %d).", result.bytes, result.read_error);
+		capture_set_cleanup_failure(devc, result.read_error == LIBUSB_ERROR_NO_DEVICE ? "disconnected" : "error",
+			"Capture cleanup failed: the USB endpoint could not be drained after Stop. Reconnect the analyzer before retrying.");
 	}
-	if (empty < STOP_EMPTY_READS)
-		sr_warn("Post-stop endpoint did not become quiet after %" PRIu64
-			" bytes within the drain bound.", total);
 	if (devc->wire_trace)
 		sr_dbg("WIRE post-stop drain summary: discarded %" PRIu64 ", mod32 %u,"
-			" empty_reads %u.", total, (unsigned int)(total % 32), empty);
+			" empty_reads %u.", result.bytes, (unsigned int)(result.bytes % 32), result.empty_reads);
 	g_free(buffer);
 }
 
@@ -1474,7 +1474,8 @@ static void rollback_acquisition(struct sr_dev_inst *sdi)
 		}
 		g_usleep(USB_POLL_MS * 1000);
 	}
-	drain_stopped_endpoint(sdi);
+	if (devc->stop_sent)
+		drain_stopped_endpoint(sdi);
 	finish_acquisition(sdi);
 #if defined(_WIN32) && DLA_WCH_WORKER
 	devc->worker_dispatching = was_dispatching;
@@ -1605,7 +1606,7 @@ static int receive_worker_events(struct sr_dev_inst *sdi)
 			capture_set_failure(devc, "error", "Worker notification failed. The received samples have not been certified as intact.");
 		}
 		if (terminal.stop_status == SR_OK && !terminal.drain_quiet)
-			capture_set_failure(devc, terminal.device_disconnected ? "disconnected" : "error",
+			capture_set_cleanup_failure(devc, terminal.device_disconnected ? "disconnected" : "error",
 				"Capture cleanup failed: the USB endpoint could not be drained after Stop. Reconnect the analyzer before retrying.");
 		/* A frontend logger may request stop recursively. The completed native
 		 * I/O result is authoritative after all such callbacks have returned. */

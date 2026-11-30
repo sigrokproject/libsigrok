@@ -9,6 +9,7 @@
 #include <check.h>
 #include "lib.h"
 #include "../src/hardware/fnirsi-dla32/protocol.h"
+#include "../src/hardware/fnirsi-dla32/drain-policy.h"
 /* Exercise the non-WCH capability profile on every host. */
 #define DLA_WCH_WORKER 0
 #include "../src/hardware/fnirsi-dla32/capabilities.h"
@@ -198,6 +199,53 @@ START_TEST(test_portable_controls)
 }
 END_TEST
 
+struct drain_fixture {
+	int counts[8], errors[8], reads;
+};
+
+static int fake_drain_read(void *opaque, uint8_t *buffer, int length, int *count)
+{
+	struct drain_fixture *f = opaque;
+	(void)buffer;
+	CHECK(f->reads < 8);
+	*count = f->counts[f->reads];
+	CHECK(length > 0);
+	return f->errors[f->reads++];
+}
+
+static int64_t fake_drain_now(void *opaque)
+{
+	return ((struct drain_fixture *)opaque)->reads * 20;
+}
+
+START_TEST(test_stop_drain_outcomes)
+{
+	uint8_t buffer[32];
+	struct dla_drain_result result;
+	struct drain_fixture f = {{0, 8, 0, 0}, {0}, 0};
+	/* An empty timeout followed by residual data is not a quiet endpoint. */
+	CHECK(dla_drain_endpoint(&f, buffer, 32, 64, 200, 2,
+		fake_drain_read, fake_drain_now, &result) == 0);
+	CHECK(f.reads == 4 && result.bytes == 8 && result.empty_reads == 2);
+	f = (struct drain_fixture){{0}, {0, -4}, 0};
+	CHECK(dla_drain_endpoint(&f, buffer, 32, 64, 200, 2,
+		fake_drain_read, fake_drain_now, &result) < 0);
+	CHECK(result.read_error == -4 && result.empty_reads == 1);
+	f = (struct drain_fixture){{32, 32}, {0}, 0};
+	CHECK(dla_drain_endpoint(&f, buffer, 32, 64, 200, 2,
+		fake_drain_read, fake_drain_now, &result) < 0);
+	CHECK(f.reads == 2 && result.bytes == 64);
+	f = (struct drain_fixture){{8, 8, 8}, {0}, 0};
+	CHECK(dla_drain_endpoint(&f, buffer, 32, 64, 40, 2,
+		fake_drain_read, fake_drain_now, &result) < 0);
+	CHECK(f.reads == 2 && result.bytes == 16);
+	f = (struct drain_fixture){{33}, {0}, 0};
+	CHECK(dla_drain_endpoint(&f, buffer, 32, 64, 200, 2,
+		fake_drain_read, fake_drain_now, &result) < 0);
+	CHECK(result.read_error < 0 && result.bytes == 0);
+}
+END_TEST
+
 Suite *suite_fnirsi_dla32(void)
 {
 	Suite *s;
@@ -209,6 +257,7 @@ Suite *suite_fnirsi_dla32(void)
 	tcase_add_test(tc, test_threshold_encoding);
 	tcase_add_test(tc, test_pwm_dc_endpoints);
 	tcase_add_test(tc, test_portable_controls);
+	tcase_add_test(tc, test_stop_drain_outcomes);
 	suite_add_tcase(s, tc);
 	return s;
 }

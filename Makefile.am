@@ -374,6 +374,7 @@ endif
 if HW_FNIRSI_DLA32
 src_libdrivers_la_SOURCES += \
 	src/hardware/fnirsi-dla32/api.c \
+	src/hardware/fnirsi-dla32/drain-policy.h \
 	src/hardware/fnirsi-dla32/capture-status.h \
 	src/hardware/fnirsi-dla32/discovery.h \
 	src/hardware/fnirsi-dla32/capabilities.h \
