@@ -60,6 +60,7 @@ struct h6xx4_settings {
 	uint8_t trigger_position;	/* percent of the record before the trigger */
 	uint32_t depth;			/* samples per channel */
 	gboolean roll;
+	gboolean peak_detect;
 };
 
 /* Read position of a roll-mode acquisition. */

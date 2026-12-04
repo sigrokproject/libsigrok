@@ -58,6 +58,7 @@ static const uint32_t devopts[] = {
 	SR_CONF_HORIZ_TRIGGERPOS | SR_CONF_GET | SR_CONF_SET,
 	SR_CONF_CONTINUOUS | SR_CONF_GET | SR_CONF_SET,
 	SR_CONF_BUFFERSIZE | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
+	SR_CONF_PEAK_DETECTION | SR_CONF_GET | SR_CONF_SET,
 	/* Set for all channels at once; per channel through the channel groups. */
 	SR_CONF_VDIV | SR_CONF_SET,
 	SR_CONF_COUPLING | SR_CONF_SET,
@@ -292,6 +293,9 @@ static int config_get(uint32_t key, GVariant **data,
 	case SR_CONF_BUFFERSIZE:
 		*data = g_variant_new_uint64(s->depth);
 		break;
+	case SR_CONF_PEAK_DETECTION:
+		*data = g_variant_new_boolean(s->peak_detect);
+		break;
 	default:
 		return SR_ERR_NA;
 	}
@@ -393,6 +397,9 @@ static int config_set(uint32_t key, GVariant *data,
 		if (idx < 0)
 			return SR_ERR_ARG;
 		s->depth = buffersizes[idx];
+		break;
+	case SR_CONF_PEAK_DETECTION:
+		s->peak_detect = g_variant_get_boolean(data);
 		break;
 	default:
 		return SR_ERR_NA;

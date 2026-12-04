@@ -419,6 +419,12 @@ static void cmd_channel_select(struct h6xx4_cmd *c, const struct h6xx4_settings 
 	else
 		source_slot = 0;
 	byte2 = 63 & (((mask & 15) << 2) | (rate_halvings & 3));
+	/*
+	 * Bit 6 enables peak detect, as Hantek's Windows driver sets it; the
+	 * Android SDK masks this byte to 6 bits.
+	 */
+	if (s->peak_detect)
+		byte2 |= 0x40;
 	cmd_bytes(c, (const uint8_t[]){ 0x12, 0, byte2, 0, (max_halvings - rate_halvings) & 3,
 		((source_disabled << 2) | source_slot) & 0xff }, 6);
 }
