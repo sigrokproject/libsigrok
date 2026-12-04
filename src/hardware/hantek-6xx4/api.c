@@ -56,6 +56,8 @@ static const uint32_t devopts[] = {
 	SR_CONF_TRIGGER_SLOPE | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
 	SR_CONF_TRIGGER_LEVEL | SR_CONF_GET | SR_CONF_SET,
 	SR_CONF_HORIZ_TRIGGERPOS | SR_CONF_GET | SR_CONF_SET,
+	/* The same setting in percent, the form PulseView offers. */
+	SR_CONF_CAPTURE_RATIO | SR_CONF_GET | SR_CONF_SET,
 	SR_CONF_CONTINUOUS | SR_CONF_GET | SR_CONF_SET,
 	SR_CONF_BUFFERSIZE | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
 	SR_CONF_PEAK_DETECTION | SR_CONF_GET | SR_CONF_SET,
@@ -297,6 +299,9 @@ static int config_get(uint32_t key, GVariant **data,
 	case SR_CONF_HORIZ_TRIGGERPOS:
 		*data = g_variant_new_double(devc->horiz_triggerpos);
 		break;
+	case SR_CONF_CAPTURE_RATIO:
+		*data = g_variant_new_uint64((uint64_t)lround(devc->horiz_triggerpos * 100));
+		break;
 	case SR_CONF_CONTINUOUS:
 		*data = g_variant_new_boolean(s->auto_sweep);
 		break;
@@ -412,6 +417,11 @@ static int config_set(uint32_t key, GVariant *data,
 		if (pos < 0.0 || pos > 1.0)
 			return SR_ERR_ARG;
 		devc->horiz_triggerpos = pos;
+		break;
+	case SR_CONF_CAPTURE_RATIO:
+		if (g_variant_get_uint64(data) > 100)
+			return SR_ERR_ARG;
+		devc->horiz_triggerpos = g_variant_get_uint64(data) / 100.0;
 		break;
 	case SR_CONF_CONTINUOUS:
 		s->auto_sweep = g_variant_get_boolean(data);
