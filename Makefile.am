@@ -424,6 +424,12 @@ src_libdrivers_la_SOURCES += \
 	src/hardware/hantek-4032l/protocol.c \
 	src/hardware/hantek-4032l/api.c
 endif
+if HW_HANTEK_6XX4
+src_libdrivers_la_SOURCES += \
+	src/hardware/hantek-6xx4/protocol.h \
+	src/hardware/hantek-6xx4/protocol.c \
+	src/hardware/hantek-6xx4/api.c
+endif
 if HW_HANTEK_6XXX
 src_libdrivers_la_SOURCES += \
 	src/hardware/hantek-6xxx/protocol.h \
