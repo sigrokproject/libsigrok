@@ -27,9 +27,82 @@
 
 #define LOG_PREFIX "hantek-6xx4"
 
-struct dev_context {
+#define H6XX4_CHANNELS		4
+#define H6XX4_DEFAULT_DEPTH	4096
+#define H6XX4_NUM_TIMEBASES	25	/* 2 ns/div .. 200 ms/div, normal capture */
+#define H6XX4_NUM_VDIVS		12	/* 2 mV/div .. 10 V/div */
+#define H6XX4_CAL_OFFSET_LEN	577
+#define H6XX4_CAL_GAIN_LEN	289
+#define H6XX4_MAX_CMD_LEN	26
+#define H6XX4_MAX_CMDS		32
+
+enum h6xx4_coupling {
+	H6XX4_DC,
+	H6XX4_AC,
+	H6XX4_GND,
 };
 
+/* Acquisition settings, in the units and index spaces of the vendor SDK. */
+struct h6xx4_settings {
+	uint8_t mask;			/* enabled channels, bit 0 = CH1 */
+	uint8_t vdiv[H6XX4_CHANNELS];	/* index into the V/div table */
+	uint8_t coupling[H6XX4_CHANNELS];
+	uint8_t level[H6XX4_CHANNELS];	/* screen code (0..255) of 0 V */
+	uint8_t timebase;		/* index into the timebase table */
+	gboolean auto_sweep;
+	uint8_t slope;			/* 0 rising, 1 falling */
+	uint8_t trigger_source;		/* channel index */
+	uint8_t trigger_level;		/* screen code */
+	uint8_t trigger_position;	/* percent of the record before the trigger */
+	uint32_t depth;			/* samples per channel */
+};
+
+struct h6xx4_calibration {
+	uint16_t offsets[H6XX4_CAL_OFFSET_LEN];
+	uint16_t gains[H6XX4_CAL_GAIN_LEN];
+};
+
+/* One bulk command and the pause the vendor software keeps before it. */
+struct h6xx4_cmd {
+	uint8_t len;
+	uint8_t data[H6XX4_MAX_CMD_LEN];
+	uint8_t pause_ms;
+};
+
+struct dev_context {
+	uint16_t fpga_version;
+	unsigned int pcb_number;
+	struct h6xx4_calibration cal;
+	struct h6xx4_settings settings;	/* mask and trigger level filled at start */
+	uint64_t probe_factor[H6XX4_CHANNELS];
+	double trigger_volts;		/* at the probe tip of the trigger source */
+	double horiz_triggerpos;	/* 0.0 .. 1.0 */
+	uint64_t limit_frames;
+	uint64_t num_frames;
+	uint8_t *buf;			/* raw record of the running acquisition */
+};
+
+SR_PRIV extern const uint64_t h6xx4_vdivs[H6XX4_NUM_VDIVS][2];
+SR_PRIV extern const uint64_t h6xx4_timebases[H6XX4_NUM_TIMEBASES][2];
+
+SR_PRIV int h6xx4_sampling_mode(uint8_t mask, unsigned int timebase);
+SR_PRIV double h6xx4_sample_rate(unsigned int timebase, int mode);
+SR_PRIV unsigned int h6xx4_pcb_number(const uint8_t *field, size_t len);
+SR_PRIV void h6xx4_sanitize_offsets(uint16_t *cal);
+SR_PRIV void h6xx4_sanitize_gains(uint16_t *cal);
+SR_PRIV int h6xx4_build_configure(const struct h6xx4_settings *s,
+		const struct h6xx4_calibration *cal, uint16_t fpga_version,
+		unsigned int pcb_number, struct h6xx4_cmd *cmds);
+SR_PRIV uint32_t h6xx4_start_address(const struct h6xx4_settings *s,
+		int64_t pointer, uint16_t fpga_version);
+SR_PRIV int64_t h6xx4_parse_pointer(const uint8_t *reply);
+SR_PRIV int h6xx4_channels_read(uint8_t mask);
+SR_PRIV uint8_t h6xx4_code_from_raw(uint8_t raw);
+SR_PRIV float h6xx4_volts_per_code(unsigned int vdiv, float probe);
+
+SR_PRIV int h6xx4_init(const struct sr_dev_inst *sdi);
+SR_PRIV int h6xx4_configure(const struct sr_dev_inst *sdi);
+SR_PRIV int h6xx4_rearm(const struct sr_dev_inst *sdi);
 SR_PRIV int hantek_6xx4_receive_data(int fd, int revents, void *cb_data);
 
 #endif
