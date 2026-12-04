@@ -1143,7 +1143,9 @@ static void send_samples(const struct sr_dev_inst *sdi, int n, uint32_t count)
 			volts[i] = (code - devc->settings.level[idx]) * scale;
 		}
 
-		sr_analog_init(&analog, &encoding, &meaning, &spec, 3);
+		/* One decimal more than the ADC step needs, so rounding stays below a step. */
+		sr_analog_init(&analog, &encoding, &meaning, &spec,
+			1 - (int)floorf(log10f(scale)));
 		analog.meaning->mq = SR_MQ_VOLTAGE;
 		analog.meaning->unit = SR_UNIT_VOLT;
 		analog.meaning->channels = g_slist_append(NULL, ch);
