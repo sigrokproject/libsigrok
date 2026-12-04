@@ -523,6 +523,7 @@ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 		* (s->roll ? H6XX4_ROLL_MAX_SAMPLES : s->depth));
 	devc->num_frames = 0;
 	devc->num_samples = 0;
+	devc->stop_requested = FALSE;
 	memset(&devc->roll, 0, sizeof(devc->roll));
 
 	if (h6xx4_configure(sdi) != SR_OK)
@@ -547,11 +548,13 @@ static int dev_acquisition_stop(struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc;
 
+	/*
+	 * Frontends such as PulseView may call this from another thread, even
+	 * while dev_acquisition_start() is still running; the poll callback
+	 * winds the acquisition up in the session thread.
+	 */
 	devc = sdi->priv;
-	sr_session_source_remove(sdi->session, -1);
-	std_session_send_df_end(sdi);
-	g_free(devc->buf);
-	devc->buf = NULL;
+	devc->stop_requested = TRUE;
 
 	return SR_OK;
 }

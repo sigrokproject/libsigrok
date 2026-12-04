@@ -1233,6 +1233,14 @@ SR_PRIV int hantek_6xx4_receive_data(int fd, int revents, void *cb_data)
 	if (!devc)
 		return TRUE;
 
+	if (devc->stop_requested) {
+		sr_session_source_remove(sdi->session, -1);
+		std_session_send_df_end(sdi);
+		g_free(devc->buf);
+		devc->buf = NULL;
+		return TRUE;
+	}
+
 	now = g_get_monotonic_time();
 	if (devc->settings.roll) {
 		if (now < devc->next_roll_read)
@@ -1246,7 +1254,7 @@ SR_PRIV int hantek_6xx4_receive_data(int fd, int revents, void *cb_data)
 		sr_err("Acquisition failed: %s.", libusb_error_name(ret));
 	if (ret != 0 || (devc->limit_msec
 			&& (uint64_t)(now - devc->start_time) / 1000 >= devc->limit_msec))
-		sr_dev_acquisition_stop(sdi);
+		devc->stop_requested = TRUE;
 
 	return TRUE;
 }

@@ -99,6 +99,7 @@ struct dev_context {
 	int64_t start_time;
 	int64_t next_roll_read;
 	struct h6xx4_roll_state roll;
+	gboolean stop_requested;
 	uint8_t *buf;			/* raw record of the running acquisition */
 };
 
