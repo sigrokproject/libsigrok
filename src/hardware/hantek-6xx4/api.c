@@ -49,7 +49,7 @@ static const uint32_t devopts[] = {
 	SR_CONF_LIMIT_SAMPLES | SR_CONF_GET | SR_CONF_SET,
 	SR_CONF_LIMIT_MSEC | SR_CONF_GET | SR_CONF_SET,
 	SR_CONF_TIMEBASE | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
-	SR_CONF_SAMPLERATE | SR_CONF_GET,
+	SR_CONF_SAMPLERATE | SR_CONF_GET | SR_CONF_SET,
 	SR_CONF_NUM_HDIV | SR_CONF_GET,
 	SR_CONF_NUM_VDIV | SR_CONF_GET,
 	SR_CONF_TRIGGER_SOURCE | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
@@ -63,12 +63,14 @@ static const uint32_t devopts[] = {
 	SR_CONF_VDIV | SR_CONF_SET,
 	SR_CONF_COUPLING | SR_CONF_SET,
 	SR_CONF_PROBE_FACTOR | SR_CONF_SET,
+	SR_CONF_FILTER | SR_CONF_SET,
 };
 
 static const uint32_t devopts_cg[] = {
 	SR_CONF_VDIV | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
 	SR_CONF_COUPLING | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
 	SR_CONF_PROBE_FACTOR | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
+	SR_CONF_FILTER | SR_CONF_GET | SR_CONF_SET,
 };
 
 static const char *channel_names[] = { "CH1", "CH2", "CH3", "CH4" };
@@ -219,6 +221,7 @@ static int config_get(uint32_t key, GVariant **data,
 	struct dev_context *devc;
 	struct sr_usb_dev_inst *usb;
 	struct h6xx4_settings *s;
+	double rate;
 	int ch;
 
 	if (!sdi)
@@ -240,6 +243,9 @@ static int config_get(uint32_t key, GVariant **data,
 			break;
 		case SR_CONF_PROBE_FACTOR:
 			*data = g_variant_new_uint64(devc->probe_factor[ch]);
+			break;
+		case SR_CONF_FILTER:
+			*data = g_variant_new_boolean(s->bandwidth_limit[ch]);
 			break;
 		default:
 			return SR_ERR_NA;
@@ -266,8 +272,12 @@ static int config_get(uint32_t key, GVariant **data,
 			h6xx4_timebases[s->timebase][1]);
 		break;
 	case SR_CONF_SAMPLERATE:
-		*data = g_variant_new_uint64((uint64_t)h6xx4_sample_rate(s->timebase,
-			h6xx4_sampling_mode(s->mask ? s->mask : 1, s->timebase)));
+		if (s->divider)
+			rate = h6xx4_capture_rate(s);
+		else
+			rate = h6xx4_sample_rate(s->timebase,
+				h6xx4_sampling_mode(s->mask ? s->mask : 1, s->timebase));
+		*data = g_variant_new_uint64((uint64_t)rate);
 		break;
 	case SR_CONF_NUM_HDIV:
 		*data = g_variant_new_int32(NUM_HDIV);
@@ -309,13 +319,15 @@ static int config_set(uint32_t key, GVariant *data,
 	struct dev_context *devc;
 	struct h6xx4_settings *s;
 	double pos;
+	uint64_t rate;
 	int ch, idx, first, last;
 
 	devc = sdi->priv;
 	s = &devc->settings;
 
 	/* Without a channel group, the per-channel keys apply to every channel. */
-	if (cg || key == SR_CONF_VDIV || key == SR_CONF_COUPLING || key == SR_CONF_PROBE_FACTOR) {
+	if (cg || key == SR_CONF_VDIV || key == SR_CONF_COUPLING || key == SR_CONF_PROBE_FACTOR
+			|| key == SR_CONF_FILTER) {
 		first = 0;
 		last = H6XX4_CHANNELS - 1;
 		if (cg) {
@@ -346,6 +358,10 @@ static int config_set(uint32_t key, GVariant *data,
 			for (ch = first; ch <= last; ch++)
 				devc->probe_factor[ch] = probe_factors[idx];
 			break;
+		case SR_CONF_FILTER:
+			for (ch = first; ch <= last; ch++)
+				s->bandwidth_limit[ch] = g_variant_get_boolean(data);
+			break;
 		default:
 			return SR_ERR_NA;
 		}
@@ -367,6 +383,14 @@ static int config_set(uint32_t key, GVariant *data,
 		if (idx < 0)
 			return SR_ERR_ARG;
 		s->timebase = idx;
+		s->divider = 0;
+		break;
+	case SR_CONF_SAMPLERATE:
+		/* Any rate up to 125 MSa/s as a clock divider; faster through the timebase. */
+		rate = g_variant_get_uint64(data);
+		if (rate == 0 || rate > H6XX4_SAMPLE_CLOCK)
+			return SR_ERR_ARG;
+		s->divider = h6xx4_divider_for_rate(rate);
 		break;
 	case SR_CONF_TRIGGER_SOURCE:
 		idx = std_str_idx(data, ARRAY_AND_SIZE(channel_names));
@@ -477,7 +501,7 @@ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 		return SR_ERR;
 	}
 	/* From 500 ms/div the device streams; data is read as it arrives. */
-	s->roll = s->timebase >= H6XX4_FIRST_ROLL_TIMEBASE;
+	s->roll = !s->divider && s->timebase >= H6XX4_FIRST_ROLL_TIMEBASE;
 	if (!s->roll && s->depth > h6xx4_max_depth(s->mask)) {
 		sr_err("Buffer size %u exceeds %u samples for the enabled channels.",
 			s->depth, h6xx4_max_depth(s->mask));

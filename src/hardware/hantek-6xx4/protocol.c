@@ -256,6 +256,55 @@ static int adc_trim(double factor)
 	return (int)v;
 }
 
+#define DIVIDED_TIMEBASE	9	/* 2 us/div: the fastest timebase that only divides the clock */
+#define TICKS_PER_CLOCK		8	/* the window command counts 1 ns ticks */
+
+/* The FPGA divides by 2.5 for register value 1 (D = 2), else by D. */
+static double effective_divider(uint32_t divider)
+{
+	return divider == 2 ? 2.5 : divider;
+}
+
+SR_PRIV unsigned int h6xx4_effective_timebase(const struct h6xx4_settings *s)
+{
+	return s->divider ? DIVIDED_TIMEBASE : s->timebase;
+}
+
+SR_PRIV uint32_t h6xx4_divider_for_rate(double rate)
+{
+	uint32_t approx, d, best;
+	double err, best_err;
+
+	approx = (uint32_t)CLAMP(lround(H6XX4_SAMPLE_CLOCK / rate), 1, G_MAXUINT32 - 1);
+	best = 1;
+	best_err = fabs(H6XX4_SAMPLE_CLOCK - rate);
+	for (d = MAX(approx, 2) - 1; d <= approx + 1; d++) {
+		err = fabs(H6XX4_SAMPLE_CLOCK / effective_divider(d) - rate);
+		if (err < best_err) {
+			best = d;
+			best_err = err;
+		}
+	}
+	/* D = 2 and 3 are not neighbours of a large approximation; check them too. */
+	for (d = 2; d <= 3; d++) {
+		err = fabs(H6XX4_SAMPLE_CLOCK / effective_divider(d) - rate);
+		if (err < best_err) {
+			best = d;
+			best_err = err;
+		}
+	}
+
+	return best;
+}
+
+SR_PRIV double h6xx4_capture_rate(const struct h6xx4_settings *s)
+{
+	if (s->divider)
+		return H6XX4_SAMPLE_CLOCK / effective_divider(s->divider);
+
+	return h6xx4_sample_rate(s->timebase, h6xx4_sampling_mode(s->mask, s->timebase));
+}
+
 static double timebase_scale(unsigned int timebase, int mode)
 {
 	static const double steps[] = { 2.0, 4.0, 8.0 };
@@ -287,7 +336,8 @@ static void cmd_window(struct h6xx4_cmd *c, const struct h6xx4_settings *s,
 	float pre_f;
 	int64_t depth, pre, post, start, length;
 
-	scale = timebase_scale(s->timebase, mode);
+	scale = s->divider ? TICKS_PER_CLOCK * effective_divider(s->divider)
+		: timebase_scale(s->timebase, mode);
 	depth = MIN(s->depth, 65536);
 	pre_f = (float)(s->trigger_position * depth);
 	pre_f = pre_f / 100.0f;
@@ -335,7 +385,7 @@ static void add_adc_setup(struct h6xx4_cmd *cmds, int *n,
 	uint8_t gain_reg;
 	int i, mode, clk_divide, ch, pair_a, pair_b, gain_b;
 
-	mode = h6xx4_sampling_mode(s->mask, s->timebase);
+	mode = h6xx4_sampling_mode(s->mask, h6xx4_effective_timebase(s));
 	if (!mode)
 		return;
 	for (i = 0; i < H6XX4_CHANNELS; i++)
@@ -385,7 +435,7 @@ static void cmd_channel_select(struct h6xx4_cmd *c, const struct h6xx4_settings 
 	uint8_t mask, src, byte2;
 
 	mask = s->mask;
-	tb = s->timebase;
+	tb = h6xx4_effective_timebase(s);
 	src = s->trigger_source;
 	count = popcount4(mask);
 	/*
@@ -582,7 +632,7 @@ SR_PRIV int h6xx4_build_configure(const struct h6xx4_settings *s,
 	if (!s->mask)
 		return 0;
 	n = 0;
-	mode = h6xx4_sampling_mode(s->mask, s->timebase);
+	mode = h6xx4_sampling_mode(s->mask, h6xx4_effective_timebase(s));
 
 	c = add_cmd(cmds, &n, 0);
 	if (fpga_version >= FPGA_NEW_PROTOCOL)
@@ -602,8 +652,11 @@ SR_PRIV int h6xx4_build_configure(const struct h6xx4_settings *s,
 	cmd_window(add_cmd(cmds, &n, 0), s, fpga_version, mode);
 	add_adc_setup(cmds, &n, s);
 
-	divider = s->timebase >= 10 && (size_t)(s->timebase - 10) < G_N_ELEMENTS(dividers)
-		? dividers[s->timebase - 10] : 1;
+	if (s->divider)
+		divider = s->divider;
+	else
+		divider = s->timebase >= 10 && (size_t)(s->timebase - 10) < G_N_ELEMENTS(dividers)
+			? dividers[s->timebase - 10] : 1;
 	c = add_cmd(cmds, &n, 0);
 	c->data[0] = 0x0f;
 	WL32(&c->data[2], divider - 1);
@@ -615,7 +668,9 @@ SR_PRIV int h6xx4_build_configure(const struct h6xx4_settings *s,
 		dc = s->coupling[ch] == H6XX4_DC;
 		high_range = s->vdiv[ch] > 8;
 		mid_range = s->vdiv[ch] > 5;
-		values[ch] = high_range << 6 | (1 - high_range) << 5 | mid_range << 4
+		/* Bit 7 limits the bandwidth (Windows driver bCHBWLimit). */
+		values[ch] = (s->bandwidth_limit[ch] ? 1 : 0) << 7
+			| high_range << 6 | (1 - high_range) << 5 | mid_range << 4
 			| (1 - mid_range) << 3 | dc << 2 | 1 << 1;
 	}
 	c = add_cmd(cmds, &n, 0);
@@ -707,15 +762,14 @@ SR_PRIV gboolean h6xx4_roll_step(struct h6xx4_roll_state *state, int64_t pointer
 	return *count > 0;
 }
 
+/*
+ * Bytes 0-1 trigger address, 2-3 write address, 4 phase. The SDK sums the
+ * low four bytes in a signed int and drops every capture whose write
+ * address is 0x8000 or above (a third of them on hardware); read unsigned.
+ */
 SR_PRIV int64_t h6xx4_parse_pointer(const uint8_t *reply)
 {
-	int32_t low;
-
-	/* The SDK sums the low four bytes in a Java int and overflows. */
-	low = (int32_t)((uint32_t)reply[0] | (uint32_t)reply[1] << 8
-		| (uint32_t)reply[2] << 16 | (uint32_t)reply[3] << 24);
-
-	return (int64_t)low + ((int64_t)reply[4] << 32);
+	return (int64_t)RL32(reply) | ((int64_t)reply[4] << 32);
 }
 
 SR_PRIV uint32_t h6xx4_start_address(const struct h6xx4_settings *s,
@@ -725,8 +779,9 @@ SR_PRIV uint32_t h6xx4_start_address(const struct h6xx4_settings *s,
 	int64_t address, write_pos, phase, correction, lag;
 	int mode, n;
 
-	mode = h6xx4_sampling_mode(s->mask, s->timebase);
-	scale = timebase_scale(s->timebase, mode);
+	mode = h6xx4_sampling_mode(s->mask, h6xx4_effective_timebase(s));
+	scale = s->divider ? TICKS_PER_CLOCK * effective_divider(s->divider)
+		: timebase_scale(s->timebase, mode);
 	lag = scale > 0 ? (int)(fpga_delay(fpga_version) / scale) : 0;
 	fraction = s->trigger_position / 100.0;
 	write_pos = (pointer >> 16) & 0xffff;
@@ -1120,10 +1175,6 @@ static int capture_frame(const struct sr_dev_inst *sdi)
 	ret = read_pointer(sdi->conn, &pointer);
 	if (ret < 0)
 		return ret;
-	if (pointer < 0) {
-		sr_err("Capture pointer out of range.");
-		return LIBUSB_ERROR_OVERFLOW;
-	}
 	n = h6xx4_channels_read(devc->settings.mask);
 	address = h6xx4_start_address(&devc->settings, pointer, devc->fpga_version);
 	ret = read_block(sdi->conn, address, devc->buf, n * devc->settings.depth);
@@ -1148,7 +1199,6 @@ static int roll_read(const struct sr_dev_inst *sdi)
 	int ret, n;
 
 	devc = sdi->priv;
-	/* Only bits 16..31 are used here, which the SDK's int overflow leaves intact. */
 	ret = read_pointer(sdi->conn, &pointer);
 	if (ret < 0)
 		return ret;

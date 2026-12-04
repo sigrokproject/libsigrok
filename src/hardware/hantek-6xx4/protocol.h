@@ -61,6 +61,8 @@ struct h6xx4_settings {
 	uint32_t depth;			/* samples per channel */
 	gboolean roll;
 	gboolean peak_detect;
+	gboolean bandwidth_limit[H6XX4_CHANNELS];
+	uint32_t divider;		/* sample clock divider; 0 takes it from the timebase */
 };
 
 /* Read position of a roll-mode acquisition. */
@@ -103,7 +105,12 @@ struct dev_context {
 SR_PRIV extern const uint64_t h6xx4_vdivs[H6XX4_NUM_VDIVS][2];
 SR_PRIV extern const uint64_t h6xx4_timebases[H6XX4_NUM_TIMEBASES][2];
 
+#define H6XX4_SAMPLE_CLOCK	125000000.0
+
 SR_PRIV int h6xx4_sampling_mode(uint8_t mask, unsigned int timebase);
+SR_PRIV unsigned int h6xx4_effective_timebase(const struct h6xx4_settings *s);
+SR_PRIV double h6xx4_capture_rate(const struct h6xx4_settings *s);
+SR_PRIV uint32_t h6xx4_divider_for_rate(double rate);
 SR_PRIV double h6xx4_sample_rate(unsigned int timebase, int mode);
 SR_PRIV unsigned int h6xx4_pcb_number(const uint8_t *field, size_t len);
 SR_PRIV void h6xx4_sanitize_offsets(uint16_t *cal);
