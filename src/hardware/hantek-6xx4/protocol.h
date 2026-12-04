@@ -29,7 +29,10 @@
 
 #define H6XX4_CHANNELS		4
 #define H6XX4_DEFAULT_DEPTH	4096
-#define H6XX4_NUM_TIMEBASES	25	/* 2 ns/div .. 200 ms/div, normal capture */
+#define H6XX4_NUM_TIMEBASES	36	/* 2 ns/div .. 1000 s/div */
+#define H6XX4_FIRST_ROLL_TIMEBASE 25	/* 500 ms/div; slower timebases stream (roll mode) */
+#define H6XX4_ROLL_MAX_SAMPLES	4096	/* per channel and read, as the SDK reads */
+#define H6XX4_ROLL_INTERVAL_US	100000	/* the SDK reads roll data every 100 ms */
 #define H6XX4_NUM_VDIVS		12	/* 2 mV/div .. 10 V/div */
 #define H6XX4_CAL_OFFSET_LEN	577
 #define H6XX4_CAL_GAIN_LEN	289
@@ -56,6 +59,13 @@ struct h6xx4_settings {
 	uint8_t trigger_level;		/* screen code */
 	uint8_t trigger_position;	/* percent of the record before the trigger */
 	uint32_t depth;			/* samples per channel */
+	gboolean roll;
+};
+
+/* Read position of a roll-mode acquisition. */
+struct h6xx4_roll_state {
+	uint32_t last;		/* buffer address up to which data has been read */
+	gboolean started;	/* the first read only latches the write position */
 };
 
 struct h6xx4_calibration {
@@ -80,6 +90,12 @@ struct dev_context {
 	double horiz_triggerpos;	/* 0.0 .. 1.0 */
 	uint64_t limit_frames;
 	uint64_t num_frames;
+	uint64_t limit_samples;
+	uint64_t limit_msec;
+	uint64_t num_samples;
+	int64_t start_time;
+	int64_t next_roll_read;
+	struct h6xx4_roll_state roll;
 	uint8_t *buf;			/* raw record of the running acquisition */
 };
 
@@ -99,6 +115,8 @@ SR_PRIV uint32_t h6xx4_start_address(const struct h6xx4_settings *s,
 SR_PRIV int64_t h6xx4_parse_pointer(const uint8_t *reply);
 SR_PRIV int h6xx4_channels_read(uint8_t mask);
 SR_PRIV uint32_t h6xx4_max_depth(uint8_t mask);
+SR_PRIV gboolean h6xx4_roll_step(struct h6xx4_roll_state *state, int64_t pointer,
+		uint8_t mask, uint32_t *address, uint32_t *count);
 SR_PRIV uint8_t h6xx4_code_from_raw(uint8_t raw);
 SR_PRIV float h6xx4_volts_per_code(unsigned int vdiv, float probe);
 

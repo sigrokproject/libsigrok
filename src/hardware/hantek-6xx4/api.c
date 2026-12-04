@@ -19,6 +19,7 @@
 
 #include <config.h>
 #include <math.h>
+#include <string.h>
 #include "protocol.h"
 
 #define USB_VID			0x04b5
@@ -45,6 +46,8 @@ static const uint32_t drvopts[] = {
 static const uint32_t devopts[] = {
 	SR_CONF_CONN | SR_CONF_GET,
 	SR_CONF_LIMIT_FRAMES | SR_CONF_GET | SR_CONF_SET,
+	SR_CONF_LIMIT_SAMPLES | SR_CONF_GET | SR_CONF_SET,
+	SR_CONF_LIMIT_MSEC | SR_CONF_GET | SR_CONF_SET,
 	SR_CONF_TIMEBASE | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
 	SR_CONF_SAMPLERATE | SR_CONF_GET,
 	SR_CONF_NUM_HDIV | SR_CONF_GET,
@@ -251,6 +254,12 @@ static int config_get(uint32_t key, GVariant **data,
 	case SR_CONF_LIMIT_FRAMES:
 		*data = g_variant_new_uint64(devc->limit_frames);
 		break;
+	case SR_CONF_LIMIT_SAMPLES:
+		*data = g_variant_new_uint64(devc->limit_samples);
+		break;
+	case SR_CONF_LIMIT_MSEC:
+		*data = g_variant_new_uint64(devc->limit_msec);
+		break;
 	case SR_CONF_TIMEBASE:
 		*data = g_variant_new("(tt)", h6xx4_timebases[s->timebase][0],
 			h6xx4_timebases[s->timebase][1]);
@@ -342,6 +351,12 @@ static int config_set(uint32_t key, GVariant *data,
 	switch (key) {
 	case SR_CONF_LIMIT_FRAMES:
 		devc->limit_frames = g_variant_get_uint64(data);
+		break;
+	case SR_CONF_LIMIT_SAMPLES:
+		devc->limit_samples = g_variant_get_uint64(data);
+		break;
+	case SR_CONF_LIMIT_MSEC:
+		devc->limit_msec = g_variant_get_uint64(data);
 		break;
 	case SR_CONF_TIMEBASE:
 		idx = std_u64_tuple_idx(data, ARRAY_AND_SIZE(h6xx4_timebases));
@@ -454,7 +469,9 @@ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 		sr_err("No channel enabled.");
 		return SR_ERR;
 	}
-	if (s->depth > h6xx4_max_depth(s->mask)) {
+	/* From 500 ms/div the device streams; data is read as it arrives. */
+	s->roll = s->timebase >= H6XX4_FIRST_ROLL_TIMEBASE;
+	if (!s->roll && s->depth > h6xx4_max_depth(s->mask)) {
 		sr_err("Buffer size %u exceeds %u samples for the enabled channels.",
 			s->depth, h6xx4_max_depth(s->mask));
 		return SR_ERR_ARG;
@@ -471,14 +488,22 @@ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 	s->trigger_position = (uint8_t)lround(devc->horiz_triggerpos * 100);
 
 	g_free(devc->buf);
-	devc->buf = g_malloc(h6xx4_channels_read(s->mask) * s->depth);
+	devc->buf = g_malloc(h6xx4_channels_read(s->mask)
+		* (s->roll ? H6XX4_ROLL_MAX_SAMPLES : s->depth));
 	devc->num_frames = 0;
+	devc->num_samples = 0;
+	memset(&devc->roll, 0, sizeof(devc->roll));
 
 	if (h6xx4_configure(sdi) != SR_OK)
 		return SR_ERR;
-	g_usleep(FRONTEND_SETTLE_US);
-	if (h6xx4_rearm(sdi) != SR_OK)
-		return SR_ERR;
+	if (!s->roll) {
+		/* Discard the capture armed during configuration, which records the drift. */
+		g_usleep(FRONTEND_SETTLE_US);
+		if (h6xx4_rearm(sdi) != SR_OK)
+			return SR_ERR;
+	}
+	devc->start_time = g_get_monotonic_time();
+	devc->next_roll_read = devc->start_time;
 
 	std_session_send_df_header(sdi);
 	sr_session_source_add(sdi->session, -1, 0, POLL_INTERVAL_MS,

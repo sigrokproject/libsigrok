@@ -76,7 +76,9 @@ SR_PRIV const uint64_t h6xx4_timebases[H6XX4_NUM_TIMEBASES][2] = {
 	{ 2, 1000000 }, { 5, 1000000 }, { 10, 1000000 }, { 20, 1000000 },
 	{ 50, 1000000 }, { 100, 1000000 }, { 200, 1000000 }, { 500, 1000000 },
 	{ 1, 1000 }, { 2, 1000 }, { 5, 1000 }, { 10, 1000 }, { 20, 1000 },
-	{ 50, 1000 }, { 100, 1000 }, { 200, 1000 },
+	{ 50, 1000 }, { 100, 1000 }, { 200, 1000 }, { 500, 1000 },
+	{ 1, 1 }, { 2, 1 }, { 5, 1 }, { 10, 1 }, { 20, 1 }, { 50, 1 },
+	{ 100, 1 }, { 200, 1 }, { 500, 1 }, { 1000, 1 },
 };
 
 static const float vdiv_volts[H6XX4_NUM_VDIVS] = {
@@ -629,7 +631,9 @@ SR_PRIV int h6xx4_build_configure(const struct h6xx4_settings *s,
 	c = add_cmd(cmds, &n, 0);
 	cmd_bytes(c, (const uint8_t[]){ 0x11, 0, 0, s->slope, 1, 0 }, 6);
 	c = add_cmd(cmds, &n, 0);
-	cmd_bytes(c, (const uint8_t[]){ 0x03, 0, s->auto_sweep ? 1 : 0, 0 }, 4);
+	cmd_bytes(c, (const uint8_t[]){ 0x03, 0,
+		/* Roll mode streams without waiting for a trigger, as in the SDK. */
+		(s->auto_sweep || s->roll ? 1 : 0) | (s->roll ? 2 : 0), 0 }, 4);
 
 	return n;
 }
@@ -656,6 +660,45 @@ SR_PRIV uint32_t h6xx4_max_depth(uint8_t mask)
 	n = h6xx4_channels_read(mask);
 
 	return n ? ADDRESS_WRAP / n - H6XX4_DEPTH_STEP : 0;
+}
+
+#define ROLL_WRAP	65535	/* both vendor drivers wrap the roll position at 0xffff */
+
+/*
+ * Plan one roll read from a pointer reply. Returns FALSE when there is
+ * nothing to read; otherwise the buffer address and the samples per channel
+ * to read. Updates the state either way.
+ */
+SR_PRIV gboolean h6xx4_roll_step(struct h6xx4_roll_state *state, int64_t pointer,
+		uint8_t mask, uint32_t *address, uint32_t *count)
+{
+	int64_t write, available;
+	int n, odd;
+
+	n = h6xx4_channels_read(mask);
+	write = (pointer >> 16) & 0xffff;
+	available = write >= state->last ? write - state->last
+		: write + ADDRESS_WRAP - state->last;
+	available -= available % n;
+	if (available <= 1)
+		return FALSE;
+	if (!state->started) {
+		state->started = TRUE;
+		state->last = write;
+		return FALSE;
+	}
+	if (available > H6XX4_ROLL_MAX_SAMPLES * n) {
+		available = H6XX4_ROLL_MAX_SAMPLES * n;
+		write = state->last + available;
+		if (write > ROLL_WRAP)
+			write -= ROLL_WRAP;
+	}
+	odd = available % 2;
+	*address = state->last;
+	*count = available / n - odd;
+	state->last = write - odd;
+
+	return *count > 0;
 }
 
 SR_PRIV int64_t h6xx4_parse_pointer(const uint8_t *reply)
@@ -959,19 +1002,13 @@ static int read_status(const struct sr_dev_inst *sdi, unsigned int *status)
 	return 0;
 }
 
-static int read_record(const struct sr_dev_inst *sdi, int n)
+static int read_pointer(struct sr_usb_dev_inst *usb, int64_t *pointer)
 {
-	static const uint8_t pointer_cmd[2] = { 0x0d, 0 };
-	struct dev_context *devc;
-	struct sr_usb_dev_inst *usb;
-	uint8_t reply[REPLY_MAX], cmd[4];
-	int64_t pointer;
-	uint32_t address, length;
-	int ret, transferred;
+	static const uint8_t cmd[2] = { 0x0d, 0 };
+	uint8_t reply[REPLY_MAX];
+	int ret;
 
-	devc = sdi->priv;
-	usb = sdi->conn;
-	ret = send_command(usb, pointer_cmd, sizeof(pointer_cmd));
+	ret = send_command(usb, cmd, sizeof(cmd));
 	if (ret < 0)
 		return ret;
 	ret = read_reply(usb, reply, sizeof(reply));
@@ -979,30 +1016,32 @@ static int read_record(const struct sr_dev_inst *sdi, int n)
 		return ret;
 	if (ret < POINTER_LEN)
 		return LIBUSB_ERROR_IO;
-	pointer = h6xx4_parse_pointer(reply);
-	if (pointer < 0) {
-		sr_err("Capture pointer out of range.");
-		return LIBUSB_ERROR_OVERFLOW;
-	}
+	*pointer = h6xx4_parse_pointer(reply);
 
-	address = h6xx4_start_address(&devc->settings, pointer, devc->fpga_version);
+	return 0;
+}
+
+static int read_block(struct sr_usb_dev_inst *usb, uint32_t address,
+		uint8_t *buf, uint32_t length)
+{
+	uint8_t cmd[4], speed[10];
+	int ret, transferred;
+
 	cmd[0] = 0x0e;
 	cmd[1] = 0;
 	WL16(&cmd[2], address);
 	ret = send_command(usb, cmd, sizeof(cmd));
 	if (ret < 0)
 		return ret;
-
-	length = n * devc->settings.depth;
 	cmd[0] = 0x05;
 	WL16(&cmd[2], length / 2);
 	ret = send_command(usb, cmd, sizeof(cmd));
 	if (ret < 0)
 		return ret;
-	ret = control_in(usb, REQ_SPEED, 0, reply, 10);
+	ret = control_in(usb, REQ_SPEED, 0, speed, sizeof(speed));
 	if (ret < 0)
 		return ret;
-	ret = libusb_bulk_transfer(usb->devhdl, EP_BULK_IN, devc->buf, length,
+	ret = libusb_bulk_transfer(usb->devhdl, EP_BULK_IN, buf, length,
 		&transferred, USB_TIMEOUT_MS);
 	if (ret < 0)
 		return ret;
@@ -1010,7 +1049,8 @@ static int read_record(const struct sr_dev_inst *sdi, int n)
 	return (uint32_t)transferred == length ? 0 : LIBUSB_ERROR_IO;
 }
 
-static void send_frame(const struct sr_dev_inst *sdi, int n)
+/* Send count samples per channel from devc->buf, interleaved over n channels. */
+static void send_samples(const struct sr_dev_inst *sdi, int n, uint32_t count)
 {
 	struct dev_context *devc;
 	struct sr_datafeed_packet packet;
@@ -1021,15 +1061,12 @@ static void send_frame(const struct sr_dev_inst *sdi, int n)
 	struct sr_channel *ch;
 	GSList *l;
 	float *volts, scale;
-	uint32_t i, depth;
+	uint32_t i;
 	int slot, idx;
 	uint8_t code;
 
 	devc = sdi->priv;
-	depth = devc->settings.depth;
-	volts = g_malloc(depth * sizeof(float));
-
-	std_session_send_df_frame_begin(sdi);
+	volts = g_malloc(count * sizeof(float));
 	for (l = sdi->channels; l; l = l->next) {
 		ch = l->data;
 		if (!ch->enabled)
@@ -1038,7 +1075,7 @@ static void send_frame(const struct sr_dev_inst *sdi, int n)
 		/* Three enabled channels are read as four, in channel order. */
 		slot = n == 4 ? idx : popcount4(devc->settings.mask & ((1 << idx) - 1));
 		scale = h6xx4_volts_per_code(devc->settings.vdiv[idx], devc->probe_factor[idx]);
-		for (i = 0; i < depth; i++) {
+		for (i = 0; i < count; i++) {
 			code = devc->settings.coupling[idx] == H6XX4_GND
 				? devc->settings.level[idx]
 				: h6xx4_code_from_raw(devc->buf[i * n + slot]);
@@ -1049,23 +1086,86 @@ static void send_frame(const struct sr_dev_inst *sdi, int n)
 		analog.meaning->mq = SR_MQ_VOLTAGE;
 		analog.meaning->unit = SR_UNIT_VOLT;
 		analog.meaning->channels = g_slist_append(NULL, ch);
-		analog.num_samples = depth;
+		analog.num_samples = count;
 		analog.data = volts;
 		packet.type = SR_DF_ANALOG;
 		packet.payload = &analog;
 		sr_session_send(sdi, &packet);
 		g_slist_free(analog.meaning->channels);
 	}
-	std_session_send_df_frame_end(sdi);
 	g_free(volts);
+}
+
+static int capture_frame(const struct sr_dev_inst *sdi)
+{
+	struct dev_context *devc;
+	unsigned int status;
+	int64_t pointer;
+	uint32_t address;
+	int ret, n;
+
+	devc = sdi->priv;
+	ret = read_status(sdi, &status);
+	if (ret < 0)
+		return ret;
+	if (!(status & STATUS_READY))
+		return 0;
+
+	ret = read_pointer(sdi->conn, &pointer);
+	if (ret < 0)
+		return ret;
+	if (pointer < 0) {
+		sr_err("Capture pointer out of range.");
+		return LIBUSB_ERROR_OVERFLOW;
+	}
+	n = h6xx4_channels_read(devc->settings.mask);
+	address = h6xx4_start_address(&devc->settings, pointer, devc->fpga_version);
+	ret = read_block(sdi->conn, address, devc->buf, n * devc->settings.depth);
+	if (ret < 0)
+		return ret;
+
+	std_session_send_df_frame_begin(sdi);
+	send_samples(sdi, n, devc->settings.depth);
+	std_session_send_df_frame_end(sdi);
+	devc->num_frames++;
+	if (devc->limit_frames && devc->num_frames >= devc->limit_frames)
+		return 1;
+
+	return h6xx4_rearm(sdi) == SR_OK ? 0 : LIBUSB_ERROR_IO;
+}
+
+static int roll_read(const struct sr_dev_inst *sdi)
+{
+	struct dev_context *devc;
+	int64_t pointer;
+	uint32_t address, count;
+	int ret, n;
+
+	devc = sdi->priv;
+	/* Only bits 16..31 are used here, which the SDK's int overflow leaves intact. */
+	ret = read_pointer(sdi->conn, &pointer);
+	if (ret < 0)
+		return ret;
+	if (!h6xx4_roll_step(&devc->roll, pointer, devc->settings.mask, &address, &count))
+		return 0;
+	if (devc->limit_samples && devc->num_samples + count > devc->limit_samples)
+		count = devc->limit_samples - devc->num_samples;
+	n = h6xx4_channels_read(devc->settings.mask);
+	ret = read_block(sdi->conn, address, devc->buf, n * count);
+	if (ret < 0)
+		return ret;
+	send_samples(sdi, n, count);
+	devc->num_samples += count;
+
+	return devc->limit_samples && devc->num_samples >= devc->limit_samples;
 }
 
 SR_PRIV int hantek_6xx4_receive_data(int fd, int revents, void *cb_data)
 {
 	struct sr_dev_inst *sdi;
 	struct dev_context *devc;
-	unsigned int status;
-	int ret, n;
+	int64_t now;
+	int ret;
 
 	(void)fd;
 	(void)revents;
@@ -1077,29 +1177,19 @@ SR_PRIV int hantek_6xx4_receive_data(int fd, int revents, void *cb_data)
 	if (!devc)
 		return TRUE;
 
-	ret = read_status(sdi, &status);
-	if (ret < 0) {
-		sr_err("Status read failed: %s.", libusb_error_name(ret));
-		sr_dev_acquisition_stop(sdi);
-		return TRUE;
+	now = g_get_monotonic_time();
+	if (devc->settings.roll) {
+		if (now < devc->next_roll_read)
+			return TRUE;
+		devc->next_roll_read = now + H6XX4_ROLL_INTERVAL_US;
+		ret = roll_read(sdi);
+	} else {
+		ret = capture_frame(sdi);
 	}
-	if (!(status & STATUS_READY))
-		return TRUE;
-
-	n = h6xx4_channels_read(devc->settings.mask);
-	ret = read_record(sdi, n);
-	if (ret < 0) {
-		sr_err("Record read failed: %s.", libusb_error_name(ret));
-		sr_dev_acquisition_stop(sdi);
-		return TRUE;
-	}
-	send_frame(sdi, n);
-
-	if (devc->limit_frames && ++devc->num_frames >= devc->limit_frames) {
-		sr_dev_acquisition_stop(sdi);
-		return TRUE;
-	}
-	if (h6xx4_rearm(sdi) != SR_OK)
+	if (ret < 0)
+		sr_err("Acquisition failed: %s.", libusb_error_name(ret));
+	if (ret != 0 || (devc->limit_msec
+			&& (uint64_t)(now - devc->start_time) / 1000 >= devc->limit_msec))
 		sr_dev_acquisition_stop(sdi);
 
 	return TRUE;
