@@ -54,6 +54,7 @@ static const uint32_t devopts[] = {
 	SR_CONF_TRIGGER_LEVEL | SR_CONF_GET | SR_CONF_SET,
 	SR_CONF_HORIZ_TRIGGERPOS | SR_CONF_GET | SR_CONF_SET,
 	SR_CONF_CONTINUOUS | SR_CONF_GET | SR_CONF_SET,
+	SR_CONF_BUFFERSIZE | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
 	/* Set for all channels at once; per channel through the channel groups. */
 	SR_CONF_VDIV | SR_CONF_SET,
 	SR_CONF_COUPLING | SR_CONF_SET,
@@ -70,6 +71,8 @@ static const char *channel_names[] = { "CH1", "CH2", "CH3", "CH4" };
 static const char *coupling_options[] = { "DC", "AC", "GND" };
 static const char *trigger_slopes[] = { "r", "f" };
 static const uint64_t probe_factors[] = { 1, 10, 20, 50, 100, 500, 1000 };
+/* Samples per channel; the longest three are the limits for 3-4, 2 and 1 channels. */
+static const uint64_t buffersizes[] = { 4096, 8192, 15872, 32256, 65024 };
 
 static struct sr_dev_inst *dev_new(void)
 {
@@ -277,6 +280,9 @@ static int config_get(uint32_t key, GVariant **data,
 	case SR_CONF_CONTINUOUS:
 		*data = g_variant_new_boolean(s->auto_sweep);
 		break;
+	case SR_CONF_BUFFERSIZE:
+		*data = g_variant_new_uint64(s->depth);
+		break;
 	default:
 		return SR_ERR_NA;
 	}
@@ -367,6 +373,12 @@ static int config_set(uint32_t key, GVariant *data,
 	case SR_CONF_CONTINUOUS:
 		s->auto_sweep = g_variant_get_boolean(data);
 		break;
+	case SR_CONF_BUFFERSIZE:
+		idx = std_u64_idx(data, ARRAY_AND_SIZE(buffersizes));
+		if (idx < 0)
+			return SR_ERR_ARG;
+		s->depth = buffersizes[idx];
+		break;
 	default:
 		return SR_ERR_NA;
 	}
@@ -390,6 +402,9 @@ static int config_list(uint32_t key, GVariant **data,
 			break;
 		case SR_CONF_TRIGGER_SLOPE:
 			*data = g_variant_new_strv(ARRAY_AND_SIZE(trigger_slopes));
+			break;
+		case SR_CONF_BUFFERSIZE:
+			*data = std_gvar_array_u64(ARRAY_AND_SIZE(buffersizes));
 			break;
 		default:
 			return SR_ERR_NA;
@@ -438,6 +453,11 @@ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 	if (!s->mask) {
 		sr_err("No channel enabled.");
 		return SR_ERR;
+	}
+	if (s->depth > h6xx4_max_depth(s->mask)) {
+		sr_err("Buffer size %u exceeds %u samples for the enabled channels.",
+			s->depth, h6xx4_max_depth(s->mask));
+		return SR_ERR_ARG;
 	}
 
 	src = s->trigger_source;

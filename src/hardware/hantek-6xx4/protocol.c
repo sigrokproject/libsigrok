@@ -643,6 +643,21 @@ SR_PRIV int h6xx4_channels_read(uint8_t mask)
 	return count == 3 ? 4 : count;
 }
 
+/*
+ * Longest seamless record per channel. The 64 KiB ring buffer is shared by
+ * the channels read; a record filling all of it starts with stale data
+ * (seen on hardware with 2 and 4 channels), one packet per channel less
+ * does not.
+ */
+SR_PRIV uint32_t h6xx4_max_depth(uint8_t mask)
+{
+	int n;
+
+	n = h6xx4_channels_read(mask);
+
+	return n ? ADDRESS_WRAP / n - H6XX4_DEPTH_STEP : 0;
+}
+
 SR_PRIV int64_t h6xx4_parse_pointer(const uint8_t *reply)
 {
 	int32_t low;

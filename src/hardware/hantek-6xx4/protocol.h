@@ -35,6 +35,7 @@
 #define H6XX4_CAL_GAIN_LEN	289
 #define H6XX4_MAX_CMD_LEN	26
 #define H6XX4_MAX_CMDS		32
+#define H6XX4_DEPTH_STEP	512	/* record lengths are whole USB packets */
 
 enum h6xx4_coupling {
 	H6XX4_DC,
@@ -97,6 +98,7 @@ SR_PRIV uint32_t h6xx4_start_address(const struct h6xx4_settings *s,
 		int64_t pointer, uint16_t fpga_version);
 SR_PRIV int64_t h6xx4_parse_pointer(const uint8_t *reply);
 SR_PRIV int h6xx4_channels_read(uint8_t mask);
+SR_PRIV uint32_t h6xx4_max_depth(uint8_t mask);
 SR_PRIV uint8_t h6xx4_code_from_raw(uint8_t raw);
 SR_PRIV float h6xx4_volts_per_code(unsigned int vdiv, float probe);
 
