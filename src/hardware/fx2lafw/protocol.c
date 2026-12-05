@@ -190,10 +190,10 @@ SR_PRIV int fx2lafw_dev_open(struct sr_dev_inst *sdi, struct sr_dev_driver *di)
 				 */
 				usb->address = libusb_get_device_address(devlist[i]);
 		} else {
-			sr_err("Failed to open device: %s.",
-			       libusb_error_name(ret));
+			sr_warn("Failed to open device: %s.",
+				libusb_error_name(ret));
 			ret = SR_ERR;
-			break;
+			continue;
 		}
 
 		if (libusb_has_capability(LIBUSB_CAP_SUPPORTS_DETACH_KERNEL_DRIVER)) {
