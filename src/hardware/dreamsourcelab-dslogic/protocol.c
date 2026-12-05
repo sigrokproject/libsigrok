@@ -371,8 +371,8 @@ static bool set_trigger(const struct sr_dev_inst *sdi, struct fpga_config *cfg)
 	trigger_point = (devc->capture_ratio * devc->limit_samples) / 100;
 	if (trigger_point < DSLOGIC_ATOMIC_SAMPLES)
 		trigger_point = DSLOGIC_ATOMIC_SAMPLES;
-	const uint32_t mem_depth = devc->profile->mem_depth;
-	const uint32_t max_trigger_point = devc->continuous_mode ? ((mem_depth * 10) / 100) :
+	const uint64_t mem_depth = devc->profile->mem_depth;
+	const uint64_t max_trigger_point = devc->continuous_mode ? ((mem_depth * 10) / 100) :
 		((mem_depth * DS_MAX_TRIG_PERCENT) / 100);
 	if (trigger_point > max_trigger_point)
 		trigger_point = max_trigger_point;
