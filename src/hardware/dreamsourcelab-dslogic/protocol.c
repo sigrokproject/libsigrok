@@ -392,6 +392,10 @@ static bool set_trigger(const struct sr_dev_inst *sdi, struct fpga_config *cfg)
 				/* Ignore disabled channels with a trigger. */
 				continue;
 			channelbit = 1 << (match->channel->index);
+			/* The half-mode comparator uses both eight-bit sample lanes. */
+			if (devc->cur_samplerate == DS_MAX_LOGIC_SAMPLERATE * 2)
+				channelbit |= (channelbit & 0xff) << 8;
+
 			/* Simple trigger support (event). */
 			if (match->match == SR_TRIGGER_ONE) {
 				cfg->trig_mask0[0] &= ~channelbit;
