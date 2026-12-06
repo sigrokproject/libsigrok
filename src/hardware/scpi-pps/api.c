@@ -580,6 +580,21 @@ static int config_get(uint32_t key, GVariant **data,
 				*data = g_variant_new_string("UR");
 		}
 
+		if (devc->device->dialect == SCPI_DIALECT_RIDEN) {
+			/*
+			 * riden-dongle returns quoted SCPI strings ("CV" / "CC").
+			 * Strip surrounding double quotes before validation.
+			 */
+			size_t slen;
+			s = g_variant_get_string(*data, &slen);
+			if (slen >= 2 && s[0] == '"' && s[slen - 1] == '"') {
+				char *unquoted = g_strndup(s + 1, slen - 2);
+				g_variant_unref(*data);
+				*data = g_variant_new_string(unquoted);
+				g_free(unquoted);
+			}
+		}
+
 		s = g_variant_get_string(*data, NULL);
 		if (g_strcmp0(s, "CV") && g_strcmp0(s, "CC") && g_strcmp0(s, "CC-") &&
 			g_strcmp0(s, "UR") && g_strcmp0(s, "")) {
