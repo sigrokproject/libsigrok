@@ -37,6 +37,7 @@ struct scpi_tcp {
 	size_t length_bytes_read;
 	size_t response_length;
 	size_t response_bytes_read;
+	gboolean got_newline;
 };
 
 static int scpi_tcp_dev_inst_new(void *priv, struct drv_context *drvc,
@@ -137,6 +138,8 @@ static int scpi_tcp_read_begin(void *priv)
 
 	tcp->response_bytes_read = 0;
 	tcp->length_bytes_read = 0;
+	tcp->response_length = 0;
+	tcp->got_newline = FALSE;
 
 	return SR_OK;
 }
@@ -158,18 +161,20 @@ static int scpi_tcp_raw_read_data(void *priv, char *buf, int maxlen)
 		return SR_ERR;
 	}
 	rcvd = (size_t)ret;
+	if (rcvd == 0)
+		return 0;
 
 	/*
-	 * Raw data mode (in contrast to Rigol mode). Prepare to answer
-	 * the "completed" condition while the payload's length is not
-	 * known. Pretend that the length buffer had been received.
-	 * Assume that short reads correspond to the end of a response,
-	 * while full reads of the caller specified size suggest that
-	 * more data can follow.
+	 * Raw data mode (in contrast to Rigol mode). Consider a response
+	 * complete once a newline terminator has been received so split
+	 * TCP segments do not desynchronize subsequent SCPI commands.
 	 */
 	tcp->length_bytes_read = LENGTH_BYTES;
-	tcp->response_length = rcvd < rdlen ? rcvd : rdlen + 1;
-	tcp->response_bytes_read = rcvd;
+	tcp->response_bytes_read += rcvd;
+	if (memchr(buf, '\n', rcvd) != NULL)
+		tcp->got_newline = TRUE;
+	tcp->response_length = tcp->got_newline ?
+		tcp->response_bytes_read : tcp->response_bytes_read + 1;
 
 	return rcvd;
 }

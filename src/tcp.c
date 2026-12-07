@@ -61,6 +61,15 @@
 #  define SHUT_RDWR SD_BOTH
 #endif
 
+static inline void sr_tcp_close_fd(int fd)
+{
+#if defined _WIN32
+	closesocket(fd);
+#else
+	close(fd);
+#endif
+}
+
 #define LOG_PREFIX "tcp"
 
 /**
@@ -247,7 +256,7 @@ SR_PRIV int sr_tcp_connect(struct sr_tcp_dev_inst *tcp)
 			continue;
 		ret = connect(fd, r->ai_addr, r->ai_addrlen);
 		if (ret != 0) {
-			close(fd);
+			sr_tcp_close_fd(fd);
 			fd = -1;
 			continue;
 		}
@@ -259,6 +268,23 @@ SR_PRIV int sr_tcp_connect(struct sr_tcp_dev_inst *tcp)
 			tcp->host_addr, tcp->tcp_port, g_strerror(errno));
 		return SR_ERR_IO;
 	}
+
+	/* Avoid indefinite blocking on unresponsive TCP peers. */
+#if defined _WIN32
+	{
+		DWORD timeout_ms = 1000;
+		setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO,
+			(const char *)&timeout_ms, sizeof(timeout_ms));
+		setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO,
+			(const char *)&timeout_ms, sizeof(timeout_ms));
+	}
+#else
+	{
+		struct timeval tv = { 1, 0 };
+		setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+		setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+	}
+#endif
 
 	tcp->sock_fd = fd;
 	return SR_OK;
@@ -283,7 +309,7 @@ SR_PRIV int sr_tcp_disconnect(struct sr_tcp_dev_inst *tcp)
 		return SR_OK;
 
 	shutdown(tcp->sock_fd, SHUT_RDWR);
-	close(tcp->sock_fd);
+	sr_tcp_close_fd(tcp->sock_fd);
 	tcp->sock_fd = -1;
 	return SR_OK;
 }
@@ -359,9 +385,18 @@ SR_PRIV int sr_tcp_read_bytes(struct sr_tcp_dev_inst *tcp,
 	if (nonblocking && !sr_fd_is_readable(tcp->sock_fd))
 		return 0;
 
-	rc = recv(tcp->sock_fd, data, dlen, 0);
-	if (rc < 0)
+	rc = recv(tcp->sock_fd, (char *)data, dlen, 0);
+	if (rc < 0) {
+#if defined _WIN32
+		int werr = WSAGetLastError();
+		if (werr == WSAETIMEDOUT || werr == WSAEWOULDBLOCK)
+			return 0;
+#else
+		if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+			return 0;
+#endif
 		return SR_ERR_IO;
+	}
 	got = (size_t)rc;
 	return got;
 }

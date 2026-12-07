@@ -1701,6 +1701,84 @@ static const struct scpi_command rs_hmp4040_cmd[] = {
 	ALL_ZERO
 };
 
+/* Riden RD60xx series (via riden-dongle SCPI firmware) */
+static const uint32_t riden_rd60xx_devopts[] = {
+	SR_CONF_CONTINUOUS,
+	SR_CONF_LIMIT_SAMPLES | SR_CONF_GET | SR_CONF_SET,
+	SR_CONF_LIMIT_MSEC | SR_CONF_GET | SR_CONF_SET,
+};
+
+static const uint32_t riden_rd60xx_devopts_cg[] = {
+	SR_CONF_VOLTAGE | SR_CONF_GET,
+	SR_CONF_VOLTAGE_TARGET | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
+	SR_CONF_CURRENT | SR_CONF_GET,
+	SR_CONF_CURRENT_LIMIT | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
+	SR_CONF_ENABLED | SR_CONF_GET | SR_CONF_SET,
+	SR_CONF_REGULATION | SR_CONF_GET,
+	SR_CONF_OVER_VOLTAGE_PROTECTION_ACTIVE | SR_CONF_GET,
+	SR_CONF_OVER_VOLTAGE_PROTECTION_THRESHOLD | SR_CONF_SET,
+	SR_CONF_OVER_CURRENT_PROTECTION_ACTIVE | SR_CONF_GET,
+	SR_CONF_OVER_CURRENT_PROTECTION_THRESHOLD | SR_CONF_SET,
+};
+
+static const struct channel_group_spec riden_rd60xx_cg[] = {
+	{ "1", CH_IDX(0), PPS_OVP | PPS_OCP, SR_MQFLAG_DC },
+};
+
+static const struct channel_spec riden_rd6006_ch[] = {
+	{ "1", { 0, 60, 0.01, 2, 2 }, { 0, 6, 0.001, 3, 3 }, { 0, 360, 0, 2, 2 }, FREQ_DC_ONLY, NO_OVP_LIMITS, NO_OCP_LIMITS, NO_OCP_DELAY },
+};
+
+static const struct channel_spec riden_rd6006p_ch[] = {
+	{ "1", { 0, 60, 0.001, 3, 3 }, { 0, 6, 0.0001, 4, 4 }, { 0, 360, 0, 3, 3 }, FREQ_DC_ONLY, NO_OVP_LIMITS, NO_OCP_LIMITS, NO_OCP_DELAY },
+};
+
+static const struct channel_spec riden_rd6012_ch[] = {
+	{ "1", { 0, 60, 0.01, 2, 2 }, { 0, 12, 0.01, 2, 2 }, { 0, 720, 0, 2, 2 }, FREQ_DC_ONLY, NO_OVP_LIMITS, NO_OCP_LIMITS, NO_OCP_DELAY },
+};
+
+static const struct channel_spec riden_rd6012p_ch[] = {
+	{ "1", { 0, 60, 0.001, 3, 3 }, { 0, 12, 0.001, 3, 3 }, { 0, 720, 0, 3, 3 }, FREQ_DC_ONLY, NO_OVP_LIMITS, NO_OCP_LIMITS, NO_OCP_DELAY },
+};
+
+static const struct channel_spec riden_rd6018_ch[] = {
+	{ "1", { 0, 60, 0.01, 2, 2 }, { 0, 18, 0.01, 2, 2 }, { 0, 1080, 0, 2, 2 }, FREQ_DC_ONLY, NO_OVP_LIMITS, NO_OCP_LIMITS, NO_OCP_DELAY },
+};
+
+static const struct channel_spec riden_rd6018p_ch[] = {
+	{ "1", { 0, 60, 0.001, 3, 3 }, { 0, 18, 0.001, 3, 3 }, { 0, 1080, 0, 3, 3 }, FREQ_DC_ONLY, NO_OVP_LIMITS, NO_OCP_LIMITS, NO_OCP_DELAY },
+};
+
+static const struct channel_spec riden_rd6024_ch[] = {
+	{ "1", { 0, 60, 0.01, 2, 2 }, { 0, 24, 0.01, 2, 2 }, { 0, 1440, 0, 2, 2 }, FREQ_DC_ONLY, NO_OVP_LIMITS, NO_OCP_LIMITS, NO_OCP_DELAY },
+};
+
+static const struct channel_spec riden_rd6030_ch[] = {
+	{ "1", { 0, 60, 0.01, 2, 2 }, { 0, 30, 0.01, 2, 2 }, { 0, 1800, 0, 2, 2 }, FREQ_DC_ONLY, NO_OVP_LIMITS, NO_OCP_LIMITS, NO_OCP_DELAY },
+};
+
+static const struct scpi_command riden_rd60xx_cmd[] = {
+	{ SCPI_CMD_GET_MEAS_VOLTAGE, "MEAS:VOLT?" },
+	{ SCPI_CMD_GET_MEAS_CURRENT, "MEAS:CURR?" },
+	{ SCPI_CMD_GET_MEAS_POWER, "MEAS:POW?" },
+	{ SCPI_CMD_GET_VOLTAGE_TARGET, "VOLT?" },
+	{ SCPI_CMD_SET_VOLTAGE_TARGET, "VOLT %.3f" },
+	{ SCPI_CMD_GET_CURRENT_LIMIT, "CURR?" },
+	{ SCPI_CMD_SET_CURRENT_LIMIT, "CURR %.4f" },
+	{ SCPI_CMD_GET_OUTPUT_ENABLED, "OUTP?" },
+	{ SCPI_CMD_SET_OUTPUT_ENABLE, "OUTP 1" },
+	{ SCPI_CMD_SET_OUTPUT_DISABLE, "OUTP 0" },
+	{ SCPI_CMD_GET_OUTPUT_REGULATION, "OUTP:MODE?" },
+	{ SCPI_CMD_GET_OVER_VOLTAGE_PROTECTION_ACTIVE, "VOLT:PROT:TRIP?" },
+	{ SCPI_CMD_GET_OVER_CURRENT_PROTECTION_ACTIVE, "CURR:PROT:TRIP?" },
+	{ SCPI_CMD_SET_OVER_VOLTAGE_PROTECTION_THRESHOLD, "VOLT:LIM %.3f" },
+	{ SCPI_CMD_SET_OVER_CURRENT_PROTECTION_THRESHOLD, "CURR:LIM %.4f" },
+	{ SCPI_CMD_BEEPER, "SYST:BEEP:STAT?" },
+	{ SCPI_CMD_BEEPER_ENABLE, "SYST:BEEP:STAT 1" },
+	{ SCPI_CMD_BEEPER_DISABLE, "SYST:BEEP:STAT 0" },
+	ALL_ZERO
+};
+
 SR_PRIV const struct scpi_pps pps_profiles[] = {
 	/* Agilent N5763A */
 	{ "Agilent", "N5763A", SCPI_DIALECT_UNKNOWN, 0,
@@ -2229,6 +2307,88 @@ SR_PRIV const struct scpi_pps pps_profiles[] = {
 		ARRAY_AND_SIZE(rs_hmp4040_ch),
 		ARRAY_AND_SIZE(rs_hmp4040_cg),
 		rs_hmp4040_cmd,
+		.probe_channels = NULL,
+		.init_acquisition = NULL,
+		.update_status = NULL,
+	},
+
+	/* Riden RD60xx series (via riden-dongle SCPI firmware) */
+	{ "Riden", "RD6006", SCPI_DIALECT_RIDEN, 0,
+		ARRAY_AND_SIZE(riden_rd60xx_devopts),
+		ARRAY_AND_SIZE(riden_rd60xx_devopts_cg),
+		ARRAY_AND_SIZE(riden_rd6006_ch),
+		ARRAY_AND_SIZE(riden_rd60xx_cg),
+		riden_rd60xx_cmd,
+		.probe_channels = NULL,
+		.init_acquisition = NULL,
+		.update_status = NULL,
+	},
+	{ "Riden", "RD6006P", SCPI_DIALECT_RIDEN, 0,
+		ARRAY_AND_SIZE(riden_rd60xx_devopts),
+		ARRAY_AND_SIZE(riden_rd60xx_devopts_cg),
+		ARRAY_AND_SIZE(riden_rd6006p_ch),
+		ARRAY_AND_SIZE(riden_rd60xx_cg),
+		riden_rd60xx_cmd,
+		.probe_channels = NULL,
+		.init_acquisition = NULL,
+		.update_status = NULL,
+	},
+	{ "Riden", "RD6012", SCPI_DIALECT_RIDEN, 0,
+		ARRAY_AND_SIZE(riden_rd60xx_devopts),
+		ARRAY_AND_SIZE(riden_rd60xx_devopts_cg),
+		ARRAY_AND_SIZE(riden_rd6012_ch),
+		ARRAY_AND_SIZE(riden_rd60xx_cg),
+		riden_rd60xx_cmd,
+		.probe_channels = NULL,
+		.init_acquisition = NULL,
+		.update_status = NULL,
+	},
+	{ "Riden", "RD6012P", SCPI_DIALECT_RIDEN, 0,
+		ARRAY_AND_SIZE(riden_rd60xx_devopts),
+		ARRAY_AND_SIZE(riden_rd60xx_devopts_cg),
+		ARRAY_AND_SIZE(riden_rd6012p_ch),
+		ARRAY_AND_SIZE(riden_rd60xx_cg),
+		riden_rd60xx_cmd,
+		.probe_channels = NULL,
+		.init_acquisition = NULL,
+		.update_status = NULL,
+	},
+	{ "Riden", "RD6018", SCPI_DIALECT_RIDEN, 0,
+		ARRAY_AND_SIZE(riden_rd60xx_devopts),
+		ARRAY_AND_SIZE(riden_rd60xx_devopts_cg),
+		ARRAY_AND_SIZE(riden_rd6018_ch),
+		ARRAY_AND_SIZE(riden_rd60xx_cg),
+		riden_rd60xx_cmd,
+		.probe_channels = NULL,
+		.init_acquisition = NULL,
+		.update_status = NULL,
+	},
+	{ "Riden", "RD6018P", SCPI_DIALECT_RIDEN, 0,
+		ARRAY_AND_SIZE(riden_rd60xx_devopts),
+		ARRAY_AND_SIZE(riden_rd60xx_devopts_cg),
+		ARRAY_AND_SIZE(riden_rd6018p_ch),
+		ARRAY_AND_SIZE(riden_rd60xx_cg),
+		riden_rd60xx_cmd,
+		.probe_channels = NULL,
+		.init_acquisition = NULL,
+		.update_status = NULL,
+	},
+	{ "Riden", "RD6024", SCPI_DIALECT_RIDEN, 0,
+		ARRAY_AND_SIZE(riden_rd60xx_devopts),
+		ARRAY_AND_SIZE(riden_rd60xx_devopts_cg),
+		ARRAY_AND_SIZE(riden_rd6024_ch),
+		ARRAY_AND_SIZE(riden_rd60xx_cg),
+		riden_rd60xx_cmd,
+		.probe_channels = NULL,
+		.init_acquisition = NULL,
+		.update_status = NULL,
+	},
+	{ "Riden", "RD6030", SCPI_DIALECT_RIDEN, 0,
+		ARRAY_AND_SIZE(riden_rd60xx_devopts),
+		ARRAY_AND_SIZE(riden_rd60xx_devopts_cg),
+		ARRAY_AND_SIZE(riden_rd6030_ch),
+		ARRAY_AND_SIZE(riden_rd60xx_cg),
+		riden_rd60xx_cmd,
 		.probe_channels = NULL,
 		.init_acquisition = NULL,
 		.update_status = NULL,
