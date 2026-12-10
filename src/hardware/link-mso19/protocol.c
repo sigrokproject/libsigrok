@@ -555,10 +555,36 @@ static uint8_t mso_calc_trigger_width(const struct dev_context *devc)
 	return (uint8_t)(width_samples - TRIG_WIDTH_MIN_SAMPLES);
 }
 
+static uint16_t mso_calc_hw_trigger_pos(const struct dev_context *devc)
+{
+	uint16_t mag, sign, offset;
+
+	mag = devc->ctltrig_pos & TRIG_POS_VALUE_MASK;
+	sign = devc->ctltrig_pos & TRIG_POS_IS_NEGATIVE;
+
+	/*
+	 * Compensate for the CPLD trigger comparator pipeline delay (from
+	 * Link Instruments' mso19fcgi ConfigureTriggerPosition).
+	 */
+	if (devc->cur_rate >= SR_MHZ(200))
+		offset = 11;
+	else if (devc->cur_rate >= SR_MHZ(50))
+		offset = 9;
+	else
+		offset = 3;
+
+	if (mag + offset > TRIG_POS_VALUE_MASK)
+		mag = TRIG_POS_VALUE_MASK;
+	else
+		mag += offset;
+
+	return mag | sign;
+}
+
 SR_PRIV int mso_configure_trigger(const struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc;
-	uint16_t threshold_value;
+	uint16_t threshold_value, hw_trig_pos;
 	uint8_t reg_trig, trig_width;
 
 	devc = sdi->priv;
@@ -566,14 +592,15 @@ SR_PRIV int mso_configure_trigger(const struct sr_dev_inst *sdi)
 	/* REG_TRIG also holds the 2 MSB bits from the 10-bit threshold. */
 	reg_trig = mso_calc_trigger_register(devc, threshold_value);
 	trig_width = mso_calc_trigger_width(devc);
+	hw_trig_pos = mso_calc_hw_trigger_pos(devc);
 
 	uint16_t ops[] = {
 		mso_trans(REG_TRIG_THRESH, threshold_value & 0xff),
 		mso_trans(REG_TRIG, reg_trig),
 		mso_trans(REG_TRIG_LA_VAL, devc->la_trigger),
 		mso_trans(REG_TRIG_LA_MASK, devc->la_trigger_mask),
-		mso_trans(REG_TRIG_POS_LSB, devc->ctltrig_pos & 0xff),
-		mso_trans(REG_TRIG_POS_MSB, (devc->ctltrig_pos >> 8) & 0xff),
+		mso_trans(REG_TRIG_POS_LSB, hw_trig_pos & 0xff),
+		mso_trans(REG_TRIG_POS_MSB, (hw_trig_pos >> 8) & 0xff),
 		mso_trans(REG_TRIG_WIDTH, trig_width),
 
 		/* Select the SPI/I2C trigger config bank. */
@@ -593,9 +620,11 @@ SR_PRIV int mso_configure_trigger(const struct sr_dev_inst *sdi)
 	};
 
 	sr_dbg("Configuring trigger: thresh=0x%03x, reg_trig=0x%02x, "
-	       "la_val=0x%02x, la_mask=0x%02x, pos=0x%04x, width=%u.",
+	       "la_val=0x%02x, la_mask=0x%02x, pos=0x%04x (hw=0x%04x), "
+	       "width=%u.",
 	       threshold_value, reg_trig, devc->la_trigger,
-	       devc->la_trigger_mask, devc->ctltrig_pos, trig_width);
+	       devc->la_trigger_mask, devc->ctltrig_pos, hw_trig_pos,
+	       trig_width);
 	return mso_send_control_message(devc, ARRAY_AND_SIZE(ops));
 }
 
@@ -1592,6 +1621,7 @@ SR_PRIV int mso_configure_channels(const struct sr_dev_inst *sdi)
 	} else if (has_logic_trig) {
 		devc->use_trigger = TRUE;
 		devc->eff_trigger_source = TRIGGER_SOURCE_LA;
+		devc->eff_la_trigger_slope = TRIGGER_SLOPE_F_T;
 	}
 
 	return SR_OK;

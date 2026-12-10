@@ -21,6 +21,7 @@
  */
 
 #include <config.h>
+#include <math.h>
 #include "protocol.h"
 
 static const uint32_t scanopts[] = {
@@ -198,21 +199,25 @@ static void mso_set_trigger_pos(struct dev_context *devc, double trigger_pos)
 
 	devc->horiz_triggerpos = trigger_pos;
 
-	pos = (devc->horiz_triggerpos * MSO_NUM_SAMPLES) + 0.5;
+	pos = (int)round(devc->horiz_triggerpos * MSO_NUM_SAMPLES);
 	sign_bit = TRIG_POS_IS_POSITIVE;
 	if (pos < 0) {
 		pos = -pos;
 		sign_bit = TRIG_POS_IS_NEGATIVE;
 		if (pos < (MSO_NUM_SAMPLES + 10)) {
-			// Program doesn't allow these holdoff values, but they
-			// sometimes work, so just warn about stability.
+			/*
+			 * Vendor software disallows these holdoff values, but
+			 * they sometimes work; warn about stability.
+			 */
 			sr_warn("Trigger holdoff > -1.011 may be unstable %f", devc->horiz_triggerpos);
 		}
 	} else if (pos >= MSO_NUM_SAMPLES) {
 		pos = MSO_NUM_SAMPLES - 1;
 	} else if (pos < 10) {
-		// Program never runs trigger less than 10. It sometimes fails
-		// to trigger properly if less than 10.
+		/*
+		 * Vendor software never runs trigger position < 10; it may
+		 * fail to trigger reliably below 10 samples.
+		 */
 		sr_warn("Trigger position < .01 may be unstable %f", devc->horiz_triggerpos);
 	}
 	devc->ctltrig_pos = pos & TRIG_POS_VALUE_MASK;
@@ -232,7 +237,7 @@ static void mso_set_offset_value(struct dev_context *devc, double offset)
 	devc->dso_offset = offset;
 	scaled_value = devc->dso_offset / (double)devc->dso_probe_factor;
 	limited_value = MIN(2.0, MAX(-2.0, scaled_value));
-	value = (int)dac_center - (int)(limited_value / offset_vbit);
+	value = (int)round((double)dac_center - (limited_value / offset_vbit));
 	value = MIN(DAC_DSO_VALUE_MASK, MAX(0, value));
 	devc->dso_offset_value = value;
 	devc->dso_offset_adjusted = ((int)dac_center - value) *
@@ -695,47 +700,69 @@ static int config_get(uint32_t key, GVariant **data,
 
 	switch (key) {
 	case SR_CONF_CONN:
+		if (cg)
+			return SR_ERR_NA;
 		if (!sdi->connection_id)
 			return SR_ERR_NA;
 		*data = g_variant_new_string(sdi->connection_id);
 		break;
 	case SR_CONF_SAMPLERATE:
+		if (cg)
+			return SR_ERR_NA;
 		*data = g_variant_new_uint64(devc->cur_rate);
 		break;
 	case SR_CONF_LIMIT_SAMPLES:
+		if (cg)
+			return SR_ERR_NA;
 		*data = g_variant_new_uint64(devc->limit_samples);
 		break;
 	case SR_CONF_LIMIT_FRAMES:
+		if (cg)
+			return SR_ERR_NA;
 		*data = g_variant_new_uint64(devc->limit_frames);
 		break;
 	case SR_CONF_CAPTURE_RATIO:
+		if (cg)
+			return SR_ERR_NA;
 		*data = g_variant_new_uint64(devc->capture_ratio);
 		break;
 	case SR_CONF_NUM_VDIV:
+		if (!cg)
+			return SR_ERR_CHANNEL_GROUP;
 		if (!CG_IS_ANALOG(devc, cg))
 			return SR_ERR_NA;
 		*data = g_variant_new_int32(MSO_NUM_VDIV);
 		break;
 	case SR_CONF_VDIV:
+		if (!cg)
+			return SR_ERR_CHANNEL_GROUP;
 		if (!CG_IS_ANALOG(devc, cg))
 			return SR_ERR_NA;
 		*data = std_gvar_tuple_u64(vdivs[devc->vdiv_idx][0],
 				vdivs[devc->vdiv_idx][1]);
 		break;
 	case SR_CONF_COUPLING:
+		if (!cg)
+			return SR_ERR_CHANNEL_GROUP;
 		if (!CG_IS_ANALOG(devc, cg))
 			return SR_ERR_NA;
 		*data = g_variant_new_string(devc->coupling);
 		break;
 	case SR_CONF_PROBE_FACTOR:
+		if (!cg)
+			return SR_ERR_CHANNEL_GROUP;
 		if (!CG_IS_ANALOG(devc, cg))
 			return SR_ERR_NA;
 		*data = g_variant_new_uint64(devc->dso_probe_factor);
 		break;
 	case SR_CONF_TRIGGER_SOURCE:
+		if (cg)
+			return SR_ERR_NA;
 		*data = g_variant_new_string(trigger_sources[devc->trigger_source]);
 		break;
 	case SR_CONF_TRIGGER_SLOPE:
+		if (!cg)
+			return SR_ERR_CHANNEL_GROUP;
 		if (CG_IS_ANALOG(devc, cg))
 			*data = g_variant_new_string(dso_trigger_slopes[devc->dso_trigger_slope]);
 		else if (CG_IS_DIGITAL(devc, cg))
@@ -749,14 +776,20 @@ static int config_get(uint32_t key, GVariant **data,
 		*data = g_variant_new_double(devc->dso_trigger_level);
 		break;
 	case SR_CONF_OFFSET:
+		if (!cg)
+			return SR_ERR_CHANNEL_GROUP;
 		if (!CG_IS_ANALOG(devc, cg))
 			return SR_ERR_NA;
 		*data = g_variant_new_double(devc->dso_offset);
 		break;
 	case SR_CONF_HORIZ_TRIGGERPOS:
+		if (cg)
+			return SR_ERR_NA;
 		*data = g_variant_new_double(devc->horiz_triggerpos);
 		break;
 	case SR_CONF_LOGIC_THRESHOLD:
+		if (!cg)
+			return SR_ERR_CHANNEL_GROUP;
 		if (!CG_IS_DIGITAL(devc, cg))
 			return SR_ERR_NA;
 		*data = g_variant_new_string(logic_thresholds[devc->logic_threshold]);
@@ -780,6 +813,8 @@ static int config_set(uint32_t key, GVariant *data,
 
 	switch (key) {
 	case SR_CONF_SAMPLERATE:
+		if (cg)
+			return SR_ERR_NA;
 		tmp_u64 = g_variant_get_uint64(data);
 		if (!mso_rate_supported(devc, tmp_u64)) {
 			sr_err("Unsupported samplerate %" PRIu64 " Hz.", tmp_u64);
@@ -791,12 +826,18 @@ static int config_set(uint32_t key, GVariant *data,
 		mso_set_offset_value(devc, devc->dso_offset);
 		break;
 	case SR_CONF_LIMIT_SAMPLES:
+		if (cg)
+			return SR_ERR_NA;
 		devc->limit_samples = g_variant_get_uint64(data);
 		break;
 	case SR_CONF_LIMIT_FRAMES:
+		if (cg)
+			return SR_ERR_NA;
 		devc->limit_frames = g_variant_get_uint64(data);
 		break;
 	case SR_CONF_CAPTURE_RATIO:
+		if (cg)
+			return SR_ERR_NA;
 		tmp_u64 = g_variant_get_uint64(data);
 		if (tmp_u64 > 100)
 			return SR_ERR_ARG;
@@ -804,20 +845,26 @@ static int config_set(uint32_t key, GVariant *data,
 		mso_set_trigger_pos(devc, (double)tmp_u64 / 100.0);
 		break;
 	case SR_CONF_VDIV:
-		if (!CG_IS_ANALOG(devc, cg))
+		if (!cg)
 			return SR_ERR_CHANNEL_GROUP;
+		if (!CG_IS_ANALOG(devc, cg))
+			return SR_ERR_NA;
 		idx = std_u64_tuple_idx(data, ARRAY_AND_SIZE(vdivs));
 		if (idx < 0)
 			return SR_ERR_ARG;
 		devc->vdiv_idx = idx;
 		break;
 	case SR_CONF_TRIGGER_SOURCE:
+		if (cg)
+			return SR_ERR_NA;
 		idx = std_str_idx(data, ARRAY_AND_SIZE(trigger_sources));
 		if (idx < 0)
 			return SR_ERR_ARG;
 		devc->trigger_source = idx;
 		break;
 	case SR_CONF_TRIGGER_SLOPE:
+		if (!cg)
+			return SR_ERR_CHANNEL_GROUP;
 		if (CG_IS_ANALOG(devc, cg)) {
 			idx = std_str_idx(data, ARRAY_AND_SIZE(dso_trigger_slopes));
 			if (idx < 0)
@@ -834,15 +881,19 @@ static int config_set(uint32_t key, GVariant *data,
 		break;
 	case SR_CONF_TRIGGER_LEVEL:
 		if (cg && !CG_IS_ANALOG(devc, cg))
-			return SR_ERR_ARG;
+			return SR_ERR_NA;
 		mso_set_trigger_level(devc, g_variant_get_double(data));
 		break;
 	case SR_CONF_OFFSET:
-		if (!CG_IS_ANALOG(devc, cg))
+		if (!cg)
 			return SR_ERR_CHANNEL_GROUP;
+		if (!CG_IS_ANALOG(devc, cg))
+			return SR_ERR_NA;
 		mso_set_offset_value(devc, g_variant_get_double(data));
 		break;
 	case SR_CONF_HORIZ_TRIGGERPOS:
+		if (cg)
+			return SR_ERR_NA;
 		pos = g_variant_get_double(data);
 		/* Negative position equates to trigger holdoff. */
 		if (pos < -10.0 || pos > 1.0) {
@@ -856,16 +907,20 @@ static int config_set(uint32_t key, GVariant *data,
 			devc->capture_ratio = 0;
 		break;
 	case SR_CONF_COUPLING:
-		if (!CG_IS_ANALOG(devc, cg))
+		if (!cg)
 			return SR_ERR_CHANNEL_GROUP;
+		if (!CG_IS_ANALOG(devc, cg))
+			return SR_ERR_NA;
 		idx = std_str_idx(data, ARRAY_AND_SIZE(coupling));
 		if (idx < 0)
 			return SR_ERR_ARG;
 		devc->coupling = coupling[idx];
 		break;
 	case SR_CONF_PROBE_FACTOR:
-		if (!CG_IS_ANALOG(devc, cg))
+		if (!cg)
 			return SR_ERR_CHANNEL_GROUP;
+		if (!CG_IS_ANALOG(devc, cg))
+			return SR_ERR_NA;
 		idx = std_u64_idx(data, ARRAY_AND_SIZE(probe_factors));
 		if (idx < 0)
 			return SR_ERR_ARG;
@@ -874,8 +929,10 @@ static int config_set(uint32_t key, GVariant *data,
 		mso_set_offset_value(devc, devc->dso_offset);
 		break;
 	case SR_CONF_LOGIC_THRESHOLD:
-		if (!CG_IS_DIGITAL(devc, cg))
+		if (!cg)
 			return SR_ERR_CHANNEL_GROUP;
+		if (!CG_IS_DIGITAL(devc, cg))
+			return SR_ERR_NA;
 		idx = std_str_idx(data, ARRAY_AND_SIZE(logic_thresholds));
 		if (idx < 0)
 			return SR_ERR_ARG;
@@ -901,6 +958,9 @@ static int config_list(uint32_t key, GVariant **data,
 
 	switch (key) {
 	case SR_CONF_SCAN_OPTIONS:
+		if (cg)
+			return SR_ERR_NA;
+		return STD_CONFIG_LIST(key, data, sdi, cg, scanopts, drvopts, devopts);
 	case SR_CONF_DEVICE_OPTIONS:
 		if (!cg)
 			return STD_CONFIG_LIST(key, data, sdi, cg, scanopts, drvopts, devopts);
@@ -912,27 +972,39 @@ static int config_list(uint32_t key, GVariant **data,
 			return SR_ERR_NA;
 		break;
 	case SR_CONF_SAMPLERATE:
+		if (cg)
+			return SR_ERR_NA;
 		*data = mso_samplerates_list(sdi ? sdi->priv : NULL);
 		break;
 	case SR_CONF_VDIV:
-		if (!CG_IS_ANALOG(devc, cg))
+		if (!cg)
 			return SR_ERR_CHANNEL_GROUP;
+		if (!CG_IS_ANALOG(devc, cg))
+			return SR_ERR_NA;
 		*data = std_gvar_tuple_array(ARRAY_AND_SIZE(vdivs));
 		break;
 	case SR_CONF_PROBE_FACTOR:
-		if (!CG_IS_ANALOG(devc, cg))
+		if (!cg)
 			return SR_ERR_CHANNEL_GROUP;
+		if (!CG_IS_ANALOG(devc, cg))
+			return SR_ERR_NA;
 		*data = std_gvar_array_u64(ARRAY_AND_SIZE(probe_factors));
 		break;
 	case SR_CONF_COUPLING:
-		if (!CG_IS_ANALOG(devc, cg))
+		if (!cg)
 			return SR_ERR_CHANNEL_GROUP;
+		if (!CG_IS_ANALOG(devc, cg))
+			return SR_ERR_NA;
 		*data = g_variant_new_strv(ARRAY_AND_SIZE(coupling));
 		break;
 	case SR_CONF_TRIGGER_SOURCE:
+		if (cg)
+			return SR_ERR_NA;
 		*data = g_variant_new_strv(ARRAY_AND_SIZE(trigger_sources));
 		break;
 	case SR_CONF_TRIGGER_SLOPE:
+		if (!cg)
+			return SR_ERR_CHANNEL_GROUP;
 		if (CG_IS_ANALOG(devc, cg))
 			*data = g_variant_new_strv(ARRAY_AND_SIZE(dso_trigger_slopes));
 		else if (CG_IS_DIGITAL(devc, cg))
@@ -941,11 +1013,15 @@ static int config_list(uint32_t key, GVariant **data,
 			return SR_ERR_NA;
 		break;
 	case SR_CONF_TRIGGER_MATCH:
+		if (cg)
+			return SR_ERR_NA;
 		*data = std_gvar_array_i32(ARRAY_AND_SIZE(trigger_matches));
 		break;
 	case SR_CONF_LOGIC_THRESHOLD:
-		if (!CG_IS_DIGITAL(devc, cg))
+		if (!cg)
 			return SR_ERR_CHANNEL_GROUP;
+		if (!CG_IS_DIGITAL(devc, cg))
+			return SR_ERR_NA;
 		*data = g_variant_new_strv(ARRAY_AND_SIZE(logic_thresholds));
 		break;
 	default:
@@ -1018,16 +1094,15 @@ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 	if (ret != SR_OK)
 		return ret;
 
-	devc->acq_running = TRUE;
-
-	std_session_send_df_header(sdi);
-
 	ret = mso_transport_source_add(sdi);
 	if (ret != SR_OK) {
-		devc->acq_running = FALSE;
 		(void)mso_reset_fsm(sdi);
 		return ret;
 	}
+
+	devc->acq_running = TRUE;
+
+	std_session_send_df_header(sdi);
 
 	return SR_OK;
 }
