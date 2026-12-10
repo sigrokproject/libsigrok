@@ -66,15 +66,400 @@ static inline uint16_t mso_trans(uint8_t addr, uint8_t val)
 	return g_htons(word);
 }
 
-static int mso_send_control_message(struct sr_serial_dev_inst *serial,
+#ifdef HAVE_LIBUSB_1_0
+#define CP210X_INTERFACE	0
+#define CP210X_EP_OUT		0x01
+#define CP210X_EP_IN		0x81
+#define CP210X_MAX_PKT		64
+#define CP210X_REQTYPE_OUT	(LIBUSB_ENDPOINT_OUT | \
+				 LIBUSB_REQUEST_TYPE_VENDOR | \
+				 LIBUSB_RECIPIENT_INTERFACE)
+#define CP210X_REQ_IFC_ENABLE	0x00
+#define CP210X_REQ_SET_LINE_CTL	0x03
+#define CP210X_REQ_SET_MHS	0x07
+#define CP210X_REQ_PURGE	0x12
+#define CP210X_REQ_SET_FLOW	0x13
+#define CP210X_REQ_SET_BAUDRATE	0x1e
+#define CP210X_CTRL_TIMEOUT_MS	200
+#define CP210X_BAUDRATE		460800U
+
+static gboolean mso_is_usb(const struct dev_context *devc)
+{
+	return devc && devc->usb != NULL;
+}
+
+static int mso_cp210x_ctrl(libusb_device_handle *hdl, uint8_t req,
+			   uint16_t val, uint8_t *data, uint16_t len)
+{
+	int ret;
+
+	ret = libusb_control_transfer(hdl, CP210X_REQTYPE_OUT, req, val,
+			CP210X_INTERFACE, data, len, CP210X_CTRL_TIMEOUT_MS);
+	if (ret < 0) {
+		sr_err("CP2103 control transfer 0x%02x failed: %s.",
+		       req, libusb_error_name(ret));
+		return SR_ERR_IO;
+	}
+
+	return SR_OK;
+}
+
+static int mso_cp210x_init(libusb_device_handle *hdl)
+{
+	uint8_t baud[4];
+	uint8_t flow[16];
+	int ret;
+
+	/* Enable UART. */
+	ret = mso_cp210x_ctrl(hdl, CP210X_REQ_IFC_ENABLE, 0x0001, NULL, 0);
+	if (ret != SR_OK)
+		return ret;
+
+	/* Set 460800 baud (little-endian uint32). */
+	baud[0] = (uint8_t)(CP210X_BAUDRATE & 0xff);
+	baud[1] = (uint8_t)((CP210X_BAUDRATE >> 8) & 0xff);
+	baud[2] = (uint8_t)((CP210X_BAUDRATE >> 16) & 0xff);
+	baud[3] = (uint8_t)((CP210X_BAUDRATE >> 24) & 0xff);
+	ret = mso_cp210x_ctrl(hdl, CP210X_REQ_SET_BAUDRATE, 0,
+			baud, sizeof(baud));
+	if (ret != SR_OK)
+		return ret;
+
+	/* 8N1 (8 data bits = 0x0800, no parity = 0x0000, 1 stop = 0x0000). */
+	ret = mso_cp210x_ctrl(hdl, CP210X_REQ_SET_LINE_CTL, 0x0800, NULL, 0);
+	if (ret != SR_OK)
+		return ret;
+
+	/* No hardware or software (XON/XOFF) flow control. */
+	memset(flow, 0, sizeof(flow));
+	ret = mso_cp210x_ctrl(hdl, CP210X_REQ_SET_FLOW, 0,
+			flow, sizeof(flow));
+	if (ret != SR_OK)
+		return ret;
+
+	/* Deassert DTR and RTS (mask bits 0x0100 | 0x0200, state 0). */
+	ret = mso_cp210x_ctrl(hdl, CP210X_REQ_SET_MHS, 0x0300, NULL, 0);
+	if (ret != SR_OK)
+		return ret;
+
+	/* Purge RX and TX FIFOs. */
+	return mso_cp210x_ctrl(hdl, CP210X_REQ_PURGE, 0x000f, NULL, 0);
+}
+
+static int mso_usb_rx_fill(struct dev_context *devc, unsigned int timeout_ms)
+{
+	size_t avail, req_len;
+	int ret, transferred;
+
+	if (devc->usb_rx_head == devc->usb_rx_tail) {
+		devc->usb_rx_head = 0;
+		devc->usb_rx_tail = 0;
+	} else if (devc->usb_rx_head > 0 &&
+		   sizeof(devc->usb_rx_buf) - devc->usb_rx_tail < CP210X_MAX_PKT) {
+		size_t rem = devc->usb_rx_tail - devc->usb_rx_head;
+		memmove(devc->usb_rx_buf, devc->usb_rx_buf + devc->usb_rx_head,
+			rem);
+		devc->usb_rx_head = 0;
+		devc->usb_rx_tail = rem;
+	}
+
+	avail = sizeof(devc->usb_rx_buf) - devc->usb_rx_tail;
+	req_len = (avail / CP210X_MAX_PKT) * CP210X_MAX_PKT;
+	if (req_len == 0)
+		return 0;
+
+	transferred = 0;
+	ret = libusb_bulk_transfer(devc->usb->devhdl, CP210X_EP_IN,
+			devc->usb_rx_buf + devc->usb_rx_tail, (int)req_len,
+			&transferred, timeout_ms);
+	if (transferred > 0)
+		devc->usb_rx_tail += (size_t)transferred;
+
+	if (ret != 0 && ret != LIBUSB_ERROR_TIMEOUT) {
+		sr_err("USB bulk read failed: %s.", libusb_error_name(ret));
+		return SR_ERR_IO;
+	}
+
+	return transferred;
+}
+#else
+static gboolean mso_is_usb(const struct dev_context *devc)
+{
+	(void)devc;
+	return FALSE;
+}
+#endif
+
+SR_PRIV int mso_transport_open(struct sr_dev_inst *sdi)
+{
+	struct dev_context *devc;
+
+	devc = sdi->priv;
+	if (devc->serial)
+		return std_serial_dev_open(sdi);
+
+#ifdef HAVE_LIBUSB_1_0
+	if (devc->usb) {
+		int ret;
+
+		if (!devc->sr_ctx || !devc->sr_ctx->libusb_ctx)
+			return SR_ERR_ARG;
+
+		ret = sr_usb_open(devc->sr_ctx->libusb_ctx, devc->usb);
+		if (ret != SR_OK)
+			return ret;
+
+		(void)libusb_set_auto_detach_kernel_driver(
+			devc->usb->devhdl, 1);
+
+		ret = libusb_claim_interface(devc->usb->devhdl,
+				CP210X_INTERFACE);
+		if (ret != 0) {
+			sr_err("Failed to claim USB interface %d: %s.",
+			       CP210X_INTERFACE, libusb_error_name(ret));
+			sr_usb_close(devc->usb);
+			return SR_ERR_IO;
+		}
+		devc->usb_claimed = TRUE;
+		devc->usb_rx_head = 0;
+		devc->usb_rx_tail = 0;
+
+		ret = mso_cp210x_init(devc->usb->devhdl);
+		if (ret != SR_OK) {
+			libusb_release_interface(devc->usb->devhdl,
+					CP210X_INTERFACE);
+			devc->usb_claimed = FALSE;
+			sr_usb_close(devc->usb);
+			return ret;
+		}
+
+		sdi->status = SR_ST_ACTIVE;
+		return SR_OK;
+	}
+#endif
+
+	return SR_ERR_ARG;
+}
+
+SR_PRIV int mso_transport_close(struct sr_dev_inst *sdi)
+{
+	struct dev_context *devc;
+
+	devc = sdi ? sdi->priv : NULL;
+	if (!devc)
+		return SR_ERR_ARG;
+
+	if (devc->serial)
+		return std_serial_dev_close(sdi);
+
+#ifdef HAVE_LIBUSB_1_0
+	if (devc->usb) {
+		if (devc->usb->devhdl) {
+			if (devc->usb_claimed) {
+				(void)mso_cp210x_ctrl(devc->usb->devhdl,
+						CP210X_REQ_IFC_ENABLE, 0x0000,
+						NULL, 0);
+				libusb_release_interface(devc->usb->devhdl,
+						CP210X_INTERFACE);
+				devc->usb_claimed = FALSE;
+			}
+			sr_usb_close(devc->usb);
+		}
+		devc->usb_rx_head = 0;
+		devc->usb_rx_tail = 0;
+		sdi->status = SR_ST_INACTIVE;
+		return SR_OK;
+	}
+#endif
+
+	return SR_ERR_ARG;
+}
+
+SR_PRIV void mso_transport_flush(struct dev_context *devc)
+{
+	if (!devc)
+		return;
+
+	if (devc->serial) {
+		serial_flush(devc->serial);
+		return;
+	}
+
+#ifdef HAVE_LIBUSB_1_0
+	if (devc->usb && devc->usb->devhdl) {
+		int n;
+
+		devc->usb_rx_head = 0;
+		devc->usb_rx_tail = 0;
+		(void)mso_cp210x_ctrl(devc->usb->devhdl, CP210X_REQ_PURGE,
+				0x000f, NULL, 0);
+		do {
+			devc->usb_rx_head = 0;
+			devc->usb_rx_tail = 0;
+			n = mso_usb_rx_fill(devc, 2);
+		} while (n > 0);
+		devc->usb_rx_head = 0;
+		devc->usb_rx_tail = 0;
+	}
+#endif
+}
+
+SR_PRIV int mso_transport_source_add(const struct sr_dev_inst *sdi)
+{
+	struct dev_context *devc;
+
+	devc = sdi->priv;
+	if (devc->serial)
+		return serial_source_add(sdi->session, devc->serial, G_IO_IN,
+				MSO_POLL_TIMEOUT_MS, mso_receive_data,
+				(void *)sdi);
+
+#ifdef HAVE_LIBUSB_1_0
+	if (devc->usb)
+		return sr_session_source_add(sdi->session, -1, 0,
+				MSO_POLL_TIMEOUT_MS, mso_receive_data,
+				(void *)sdi);
+#endif
+
+	return SR_ERR_ARG;
+}
+
+SR_PRIV void mso_transport_source_remove(const struct sr_dev_inst *sdi)
+{
+	struct dev_context *devc;
+
+	devc = sdi->priv;
+	if (devc->serial) {
+		serial_source_remove(sdi->session, devc->serial);
+		return;
+	}
+
+#ifdef HAVE_LIBUSB_1_0
+	if (devc->usb)
+		sr_session_source_remove(sdi->session, -1);
+#endif
+}
+
+static int mso_transport_write(struct dev_context *devc, const uint8_t *buf,
+			       size_t len, unsigned int timeout_ms)
+{
+	if (devc->serial) {
+		unsigned int tmo = MAX(timeout_ms,
+				(unsigned int)serial_timeout(devc->serial,
+					(int)len));
+		return serial_write_blocking(devc->serial, buf, len, tmo);
+	}
+
+#ifdef HAVE_LIBUSB_1_0
+	if (devc->usb && devc->usb->devhdl) {
+		size_t written;
+		int ret, transferred;
+
+		written = 0;
+		while (written < len) {
+			transferred = 0;
+			ret = libusb_bulk_transfer(devc->usb->devhdl,
+					CP210X_EP_OUT,
+					(unsigned char *)(buf + written),
+					(int)(len - written), &transferred,
+					timeout_ms);
+			if (transferred > 0)
+				written += (size_t)transferred;
+			if (ret == LIBUSB_ERROR_TIMEOUT)
+				break;
+			if (ret != 0) {
+				sr_err("USB bulk write failed: %s.",
+				       libusb_error_name(ret));
+				return SR_ERR_IO;
+			}
+		}
+		return (int)written;
+	}
+#endif
+
+	return SR_ERR_ARG;
+}
+
+static int mso_transport_read_blocking(struct dev_context *devc, uint8_t *buf,
+				       size_t len, unsigned int timeout_ms)
+{
+	if (devc->serial)
+		return serial_read_blocking(devc->serial, buf, len, timeout_ms);
+
+#ifdef HAVE_LIBUSB_1_0
+	if (devc->usb && devc->usb->devhdl) {
+		int64_t deadline_us, rem_us;
+		size_t got, chunk;
+		int ret;
+
+		got = 0;
+		deadline_us = g_get_monotonic_time() +
+			(int64_t)timeout_ms * 1000;
+		while (got < len) {
+			if (devc->usb_rx_tail > devc->usb_rx_head) {
+				chunk = MIN(len - got,
+					devc->usb_rx_tail - devc->usb_rx_head);
+				memcpy(buf + got,
+				       devc->usb_rx_buf + devc->usb_rx_head,
+				       chunk);
+				devc->usb_rx_head += chunk;
+				got += chunk;
+				continue;
+			}
+			rem_us = deadline_us - g_get_monotonic_time();
+			if (rem_us <= 0)
+				break;
+			ret = mso_usb_rx_fill(devc,
+				(unsigned int)MAX(1, (rem_us + 999) / 1000));
+			if (ret < 0)
+				return ret;
+		}
+		return (int)got;
+	}
+#endif
+
+	return SR_ERR_ARG;
+}
+
+static int mso_transport_read_nonblocking(struct dev_context *devc,
+					  uint8_t *buf, size_t len)
+{
+	if (devc->serial)
+		return serial_read_nonblocking(devc->serial, buf, len);
+
+#ifdef HAVE_LIBUSB_1_0
+	if (devc->usb && devc->usb->devhdl) {
+		size_t avail, chunk;
+		int ret;
+
+		avail = devc->usb_rx_tail - devc->usb_rx_head;
+		if (avail == 0) {
+			ret = mso_usb_rx_fill(devc, (len > 1) ? 10 : 2);
+			if (ret < 0)
+				return ret;
+			avail = devc->usb_rx_tail - devc->usb_rx_head;
+		}
+		if (avail == 0)
+			return 0;
+
+		chunk = MIN(len, avail);
+		memcpy(buf, devc->usb_rx_buf + devc->usb_rx_head, chunk);
+		devc->usb_rx_head += chunk;
+		return (int)chunk;
+	}
+#endif
+
+	return SR_ERR_ARG;
+}
+
+static int mso_send_control_message(struct dev_context *devc,
 				    const uint16_t payload[], size_t n)
 {
 	size_t payload_size, total_size;
-	unsigned int timeout_ms;
 	uint8_t *buf, *copy_ptr;
 	int ret;
 
-	if (!serial || (!payload && n > 0))
+	if (!devc || (!payload && n > 0))
 		return SR_ERR_ARG;
 
 	payload_size = n * sizeof(*payload);
@@ -90,9 +475,7 @@ static int mso_send_control_message(struct sr_serial_dev_inst *serial,
 	}
 	memcpy(copy_ptr, mso_foot, sizeof(mso_foot));
 
-	timeout_ms = MAX(MSO_SERIAL_TIMEOUT_MS,
-			serial_timeout(serial, (int)total_size));
-	ret = serial_write_blocking(serial, buf, total_size, timeout_ms);
+	ret = mso_transport_write(devc, buf, total_size, MSO_SERIAL_TIMEOUT_MS);
 	g_free(buf);
 
 	if (ret < 0) {
@@ -196,7 +579,7 @@ SR_PRIV int mso_configure_trigger(const struct sr_dev_inst *sdi)
 	       "la_val=0x%02x, la_mask=0x%02x, pos=0x%04x, width=%u.",
 	       threshold_value, reg_trig, devc->la_trigger,
 	       devc->la_trigger_mask, devc->ctltrig_pos, trig_width);
-	return mso_send_control_message(devc->serial, ARRAY_AND_SIZE(ops));
+	return mso_send_control_message(devc, ARRAY_AND_SIZE(ops));
 }
 
 SR_PRIV int mso_configure_threshold_level(const struct sr_dev_inst *sdi)
@@ -212,7 +595,7 @@ SR_PRIV int mso_read_buffer(const struct sr_dev_inst *sdi)
 	uint16_t ops[] = { mso_trans(REG_BUFFER, 0) };
 
 	sr_dbg("Requesting buffer dump.");
-	return mso_send_control_message(devc->serial, ARRAY_AND_SIZE(ops));
+	return mso_send_control_message(devc, ARRAY_AND_SIZE(ops));
 }
 
 SR_PRIV int mso_arm(const struct sr_dev_inst *sdi)
@@ -225,7 +608,7 @@ SR_PRIV int mso_arm(const struct sr_dev_inst *sdi)
 	};
 
 	sr_dbg("Requesting trigger arm.");
-	return mso_send_control_message(devc->serial, ARRAY_AND_SIZE(ops));
+	return mso_send_control_message(devc, ARRAY_AND_SIZE(ops));
 }
 
 SR_PRIV int mso_force_capture(const struct sr_dev_inst *sdi)
@@ -237,7 +620,7 @@ SR_PRIV int mso_force_capture(const struct sr_dev_inst *sdi)
 	};
 
 	sr_dbg("Requesting forced capture.");
-	return mso_send_control_message(devc->serial, ARRAY_AND_SIZE(ops));
+	return mso_send_control_message(devc, ARRAY_AND_SIZE(ops));
 }
 
 SR_PRIV int mso_dac_out(const struct sr_dev_inst *sdi, uint16_t val)
@@ -258,7 +641,7 @@ SR_PRIV int mso_dac_out(const struct sr_dev_inst *sdi, uint16_t val)
 	};
 
 	sr_dbg("Setting DAC word to 0x%04x.", val);
-	ret = mso_send_control_message(devc->serial, ARRAY_AND_SIZE(ops));
+	ret = mso_send_control_message(devc, ARRAY_AND_SIZE(ops));
 	if (ret != SR_OK)
 		return ret;
 
@@ -416,7 +799,7 @@ SR_PRIV int mso_reset_adc(const struct sr_dev_inst *sdi)
 	};
 
 	sr_dbg("Requesting ADC reset.");
-	ret = mso_send_control_message(devc->serial, ARRAY_AND_SIZE(ops));
+	ret = mso_send_control_message(devc, ARRAY_AND_SIZE(ops));
 	if (ret == SR_OK)
 		g_usleep(MSO_ANALOG_SETTLE_US);
 
@@ -432,7 +815,7 @@ SR_PRIV int mso_reset_fsm(const struct sr_dev_inst *sdi)
 	};
 
 	sr_dbg("Requesting FSM reset.");
-	return mso_send_control_message(devc->serial, ARRAY_AND_SIZE(ops));
+	return mso_send_control_message(devc, ARRAY_AND_SIZE(ops));
 }
 
 SR_PRIV int mso_start_frame(const struct sr_dev_inst *sdi)
@@ -450,7 +833,7 @@ SR_PRIV int mso_start_frame(const struct sr_dev_inst *sdi)
 	if (ret != SR_OK)
 		return ret;
 
-	ret = mso_request_status(devc->serial);
+	ret = mso_request_status(devc);
 	if (ret != SR_OK)
 		return ret;
 
@@ -473,11 +856,11 @@ SR_PRIV void stop_acquisition(const struct sr_dev_inst *sdi)
 	devc->status_pending = FALSE;
 	devc->buffer_n = 0;
 
-	serial_source_remove(sdi->session, devc->serial);
+	mso_transport_source_remove(sdi);
 
 	/* Abort any pending hardware trigger and reset the CPLD FSM. */
 	(void)mso_reset_fsm(sdi);
-	serial_flush(devc->serial);
+	mso_transport_flush(devc);
 
 	std_session_send_df_end(sdi);
 }
@@ -698,7 +1081,7 @@ SR_PRIV int mso_configure_rate(const struct sr_dev_inst *sdi, uint64_t rate)
 
 	sr_dbg("Configuring samplerate %" PRIu64 " Hz (clkrate=0x%04x, "
 	       "slowmode=0x%02x).", rate, entry->val, entry->slowmode);
-	ret = mso_send_control_message(devc->serial, ARRAY_AND_SIZE(ops));
+	ret = mso_send_control_message(devc, ARRAY_AND_SIZE(ops));
 	if (ret == SR_OK)
 		devc->cur_rate = rate;
 
@@ -718,25 +1101,25 @@ static int mso_validate_status(uint8_t val)
 	return SR_OK;
 }
 
-SR_PRIV int mso_request_status(struct sr_serial_dev_inst *serial)
+SR_PRIV int mso_request_status(struct dev_context *devc)
 {
 	uint16_t ops[] = { mso_trans(REG_STATUS, 0) };
 
 	sr_spew("Requesting trigger status.");
-	return mso_send_control_message(serial, ARRAY_AND_SIZE(ops));
+	return mso_send_control_message(devc, ARRAY_AND_SIZE(ops));
 }
 
-SR_PRIV int mso_read_status(struct sr_serial_dev_inst *serial, uint8_t *status)
+SR_PRIV int mso_read_status(struct dev_context *devc, uint8_t *status)
 {
 	uint8_t buf;
 	int ret;
 
-	ret = mso_request_status(serial);
+	ret = mso_request_status(devc);
 	if (!status || ret != SR_OK)
 		return ret;
 
 	buf = 0;
-	ret = serial_read_blocking(serial, &buf, 1, MSO_SERIAL_TIMEOUT_MS);
+	ret = mso_transport_read_blocking(devc, &buf, 1, MSO_SERIAL_TIMEOUT_MS);
 	if (ret < 0) {
 		sr_err("Failed to read status byte (%d).", ret);
 		return SR_ERR_IO;
@@ -761,11 +1144,11 @@ static int mso_recover_frame(const struct sr_dev_inst *sdi)
 	int ret;
 
 	devc = sdi->priv;
-	serial_flush(devc->serial);
+	mso_transport_flush(devc);
 	ret = mso_reset_fsm(sdi);
 	if (ret != SR_OK)
 		return ret;
-	serial_flush(devc->serial);
+	mso_transport_flush(devc);
 
 	return mso_start_frame(sdi);
 }
@@ -940,52 +1323,52 @@ SR_PRIV int mso_receive_data(int fd, int revents, void *cb_data)
 	now_us = g_get_monotonic_time();
 
 	if (!devc->reading_buffer) {
-		if (revents & G_IO_IN) {
-			n = serial_read_nonblocking(devc->serial,
+		if ((revents & G_IO_IN) ||
+		    (mso_is_usb(devc) && devc->status_pending)) {
+			n = mso_transport_read_nonblocking(devc,
 					&status_byte, 1);
 			if (n < 0) {
 				sr_err("Failed to read status byte (%d).", n);
 				stop_acquisition(sdi);
 				return TRUE;
 			}
-			if (n == 0)
-				return TRUE;
-
-			devc->status_pending = FALSE;
-			if ((status_byte & MSO_DATA_SYNC_BIT) ||
-			    mso_validate_status(status_byte) != SR_OK) {
-				sr_warn("Unexpected byte 0x%02x while polling "
-					"status; flushing and retrying.",
-					status_byte);
-				serial_flush(devc->serial);
-				return TRUE;
-			}
-
-			devc->status = status_byte;
-			action = BITS_STATUS_ACTION(status_byte);
-			if (action == STATUS_DATA_READY) {
-				devc->reading_buffer = TRUE;
-				devc->buffer_n = 0;
-				devc->frame_start_us = now_us;
-				if (mso_read_buffer(sdi) != SR_OK)
-					stop_acquisition(sdi);
-			} else if (!devc->use_trigger &&
-				   action == STATUS_TRIGGER_WAIT) {
-				if (mso_force_capture(sdi) != SR_OK ||
-				    mso_request_status(devc->serial) != SR_OK) {
-					stop_acquisition(sdi);
+			if (n > 0) {
+				devc->status_pending = FALSE;
+				if ((status_byte & MSO_DATA_SYNC_BIT) ||
+				    mso_validate_status(status_byte) != SR_OK) {
+					sr_warn("Unexpected byte 0x%02x while "
+						"polling status; flushing and "
+						"retrying.", status_byte);
+					mso_transport_flush(devc);
 					return TRUE;
 				}
-				devc->status_pending = TRUE;
-				devc->frame_start_us = now_us;
+
+				devc->status = status_byte;
+				action = BITS_STATUS_ACTION(status_byte);
+				if (action == STATUS_DATA_READY) {
+					devc->reading_buffer = TRUE;
+					devc->buffer_n = 0;
+					devc->frame_start_us = now_us;
+					if (mso_read_buffer(sdi) != SR_OK)
+						stop_acquisition(sdi);
+				} else if (!devc->use_trigger &&
+					   action == STATUS_TRIGGER_WAIT) {
+					if (mso_force_capture(sdi) != SR_OK ||
+					    mso_request_status(devc) != SR_OK) {
+						stop_acquisition(sdi);
+						return TRUE;
+					}
+					devc->status_pending = TRUE;
+					devc->frame_start_us = now_us;
+				}
+				return TRUE;
 			}
-			return TRUE;
 		}
 
 		/* Periodic timer wakeup: poll trigger status if due. */
 		if (!devc->status_pending ||
 		    (now_us - devc->frame_start_us) > MSO_STATUS_RETRY_US) {
-			if (mso_request_status(devc->serial) != SR_OK) {
+			if (mso_request_status(devc) != SR_OK) {
 				stop_acquisition(sdi);
 				return TRUE;
 			}
@@ -996,9 +1379,9 @@ SR_PRIV int mso_receive_data(int fd, int revents, void *cb_data)
 	}
 
 	/* Reading 3,072-byte sample frame. */
-	if (revents & G_IO_IN) {
+	if ((revents & G_IO_IN) || mso_is_usb(devc)) {
 		start_idx = devc->buffer_n;
-		n = serial_read_nonblocking(devc->serial,
+		n = mso_transport_read_nonblocking(devc,
 				devc->buffer + devc->buffer_n,
 				MSO_FRAME_BYTES - devc->buffer_n);
 		if (n < 0) {

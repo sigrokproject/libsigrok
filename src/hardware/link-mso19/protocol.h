@@ -117,6 +117,14 @@ struct dev_context {
 	const struct rate_map *rate_table;
 	size_t rate_table_len;
 	struct sr_serial_dev_inst *serial;
+#ifdef HAVE_LIBUSB_1_0
+	struct sr_usb_dev_inst *usb;
+	struct sr_context *sr_ctx;
+	gboolean usb_claimed;
+	uint8_t usb_rx_buf[4096];
+	size_t usb_rx_head;
+	size_t usb_rx_tail;
+#endif
 	struct sr_channel_group *cg_analog;
 	struct sr_channel_group *cg_logic;
 	struct sr_channel *analog_channel;
@@ -186,9 +194,13 @@ SR_PRIV int mso_parse_serial(const char *serial_num, const char *product,
 SR_PRIV double mso_active_vbit(const struct dev_context *devc);
 SR_PRIV uint16_t mso_active_dac_offset(const struct dev_context *devc);
 SR_PRIV double mso_active_offset_vbit(const struct dev_context *devc);
-SR_PRIV int mso_request_status(struct sr_serial_dev_inst *serial);
-SR_PRIV int mso_read_status(struct sr_serial_dev_inst *serial,
-			    uint8_t *status);
+SR_PRIV int mso_transport_open(struct sr_dev_inst *sdi);
+SR_PRIV int mso_transport_close(struct sr_dev_inst *sdi);
+SR_PRIV void mso_transport_flush(struct dev_context *devc);
+SR_PRIV int mso_transport_source_add(const struct sr_dev_inst *sdi);
+SR_PRIV void mso_transport_source_remove(const struct sr_dev_inst *sdi);
+SR_PRIV int mso_request_status(struct dev_context *devc);
+SR_PRIV int mso_read_status(struct dev_context *devc, uint8_t *status);
 SR_PRIV int mso_reset_adc(const struct sr_dev_inst *sdi);
 SR_PRIV const char *mso_select_hw_variant(struct dev_context *devc,
 		const char *product, uint16_t bcd_device);

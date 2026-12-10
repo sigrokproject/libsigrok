@@ -139,10 +139,11 @@ Both the DSO vertical offset (`DAC_SELECT_DSO = 0x0000`) and the LA logic thresh
   3. Write `REG_CTL1 = ctlbase1 | BIT_CTL1_LOAD_DAC` (rising edge; leave high at end of packet).
   4. Wait `5 ms` (`MSO_DAC_SETTLE_US`) for the SPI transfer and analog bias op-amp to settle.
 
-### 5.2 CP2103 Flow Control & Modem Lines
+### 5.2 CP2103 Flow Control, Modem Lines & Direct `libusb` Transport
 
 - USB captures of the Windows driver show the CP2103 is configured for `460800/8N1`, `ulControlHandshake = 0`, `ulFlowReplace = 0` (**no XON/XOFF**), and `DTR = 0, RTS = 0`.
 - Enabling software flow control (`flow=2` / XON/XOFF) must be avoided because control packets can contain `0x11` / `0x13` bytes if ever unescaped, and the hardware does not use XON/XOFF.
+- When `sr_serial_find_usb(0x3195, 0xf190)` finds no OS serial VCP port (such as on macOS, where no system VCP driver binds to custom VID `0x3195`), or when the user specifies `conn=3195.f190` / `conn=usb/<bus>.<addr>`, the driver opens the CP2103 directly via `libusb` and issues the same vendor control transfers (`IFC_ENABLE=0x0001`, `SET_BAUDRATE=460800`, `SET_LINE_CTL=0x0800`, `SET_FLOW=0`, `SET_MHS=0x0300`, `PURGE=0x000f`) followed by bulk transfers on `EP 0x01` (OUT) and `EP 0x81` (IN) using a 64-byte-aligned RX buffer.
 
 ### 5.3 AC / DC Coupling Switch & Capacitor Settling
 

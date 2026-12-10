@@ -254,11 +254,11 @@ static int mso_probe_handshake(const struct sr_dev_inst *sdi)
 	if (serial_open(devc->serial, SERIAL_RDWR) != SR_OK)
 		return SR_ERR;
 
-	serial_flush(devc->serial);
+	mso_transport_flush(devc);
 	ret = mso_reset_adc(sdi);
 	if (ret == SR_OK) {
-		serial_flush(devc->serial);
-		ret = mso_read_status(devc->serial, &devc->status);
+		mso_transport_flush(devc);
+		ret = mso_read_status(devc, &devc->status);
 	}
 	serial_close(devc->serial);
 
@@ -310,6 +310,84 @@ static uint16_t mso_read_bcd_device(struct sr_context *ctx,
 #endif
 }
 
+static struct sr_dev_inst *mso_init_dev_inst(struct dev_context *devc,
+		const char *product, const char *serial_num,
+		uint16_t bcd_device, const char *conn_label)
+{
+	struct sr_dev_inst *sdi;
+	struct sr_channel_group *cg;
+	const char *model;
+	unsigned int i;
+	char channel_name[8];
+
+	/*
+	 * MSO-19 stores factory calibration and hardware revision in the USB
+	 * iSerial string descriptor. Fall back to nominal defaults when
+	 * iSerial is unavailable (e.g., PTY or serial forwarder).
+	 */
+	if (!serial_num || mso_parse_serial(serial_num, product, devc) != SR_OK) {
+		sr_warn("Could not read MSO-19 calibration from USB iSerial "
+			"on %s (%s); using default calibration constants.",
+			conn_label, serial_num ? serial_num : "unavailable");
+		mso_apply_default_calibration(devc);
+	}
+
+	/* Must precede any samplerate setup: selects the divider table. */
+	model = mso_select_hw_variant(devc, product, bcd_device);
+
+	devc->ctlbase1 = BIT_CTL1_ADC_ENABLE;
+	devc->trigger_source = TRIGGER_SOURCE_AUTO;
+	devc->dso_trigger_slope = TRIGGER_SLOPE_RISING;
+	devc->la_trigger_slope = TRIGGER_SLOPE_F_T;
+	devc->capture_ratio = 50;
+	mso_set_trigger_pos(devc, 0.5);
+	devc->coupling = coupling[0];
+	devc->cur_rate = SR_MHZ(1);
+	devc->dso_probe_factor = 1;
+	devc->vdiv_idx = MSO_DEFAULT_VDIV_IDX;
+	devc->limit_samples = 0;
+	devc->limit_frames = 0;
+	devc->logic_threshold = ARRAY_SIZE(logic_thresholds) - 1;
+	devc->logic_threshold_value = logic_threshold_values[devc->logic_threshold];
+	mso_set_offset_value(devc, 0.0);
+
+	devc->protocol_trigger.spimode = 0;
+	for (i = 0; i < ARRAY_SIZE(devc->protocol_trigger.word); i++) {
+		devc->protocol_trigger.word[i] = 0;
+		devc->protocol_trigger.mask[i] = 0xff;
+	}
+
+	sdi = g_malloc0(sizeof(*sdi));
+	sdi->status = SR_ST_INACTIVE;
+	sdi->vendor = g_strdup("Link Instruments");
+	sdi->model = g_strdup(model);
+	if (devc->have_calibration) {
+		sdi->version = g_strdup_printf("r%u", devc->hwrev);
+		sdi->serial_num = g_strdup_printf("%06u", devc->unit_serial);
+	} else if (serial_num) {
+		sdi->serial_num = g_strdup(serial_num);
+	}
+	sdi->connection_id = g_strdup(conn_label);
+	sdi->priv = devc;
+
+	cg = sr_channel_group_new(sdi, "LA", NULL);
+	for (i = 0; i < MSO_NUM_LOGIC_CHANNELS; i++) {
+		g_snprintf(channel_name, sizeof(channel_name), "D%u", i);
+		cg->channels = g_slist_append(cg->channels,
+				sr_channel_new(sdi, i, SR_CHANNEL_LOGIC, TRUE,
+					channel_name));
+	}
+	devc->cg_logic = cg;
+
+	cg = sr_channel_group_new(sdi, "DSO", NULL);
+	devc->analog_channel = sr_channel_new(sdi, MSO_ANALOG_CHANNEL_INDEX,
+			SR_CHANNEL_ANALOG, TRUE, "A0");
+	cg->channels = g_slist_append(cg->channels, devc->analog_channel);
+	devc->cg_analog = cg;
+
+	return sdi;
+}
+
 static GSList *scan_probe_port(struct sr_context *ctx, GSList *devices,
 		const char *port_name, const char *serialcomm,
 		gboolean explicit_conn)
@@ -318,13 +396,10 @@ static GSList *scan_probe_port(struct sr_context *ctx, GSList *devices,
 	int usb_vid, usb_pid;
 	gboolean usb_matched;
 	char *product, *serial_num;
-	const char *tmp, *model;
+	const char *tmp;
 	uint16_t bcd_device;
 	struct dev_context *devc;
 	struct sr_dev_inst *sdi;
-	unsigned int i;
-	char channel_name[8];
-	struct sr_channel_group *cg;
 
 	port = NULL;
 	usb_matched = FALSE;
@@ -365,60 +440,12 @@ static GSList *scan_probe_port(struct sr_context *ctx, GSList *devices,
 	}
 
 	devc = g_malloc0(sizeof(*devc));
-
-	/*
-	 * MSO-19 stores factory calibration and hardware revision in the USB
-	 * iSerial string descriptor. Fall back to nominal defaults when
-	 * iSerial is unavailable (e.g., PTY or serial forwarder).
-	 */
-	if (!serial_num || mso_parse_serial(serial_num, product, devc) != SR_OK) {
-		sr_warn("Could not read MSO-19 calibration from USB iSerial "
-			"on %s (%s); using default calibration constants.",
-			port_name, serial_num ? serial_num : "unavailable");
-		mso_apply_default_calibration(devc);
-	}
-
-	/* Must precede any samplerate setup: selects the divider table. */
-	model = mso_select_hw_variant(devc, product, bcd_device);
-
-	devc->ctlbase1 = BIT_CTL1_ADC_ENABLE;
-	devc->trigger_source = TRIGGER_SOURCE_AUTO;
-	devc->dso_trigger_slope = TRIGGER_SLOPE_RISING;
-	devc->la_trigger_slope = TRIGGER_SLOPE_F_T;
-	devc->capture_ratio = 50;
-	mso_set_trigger_pos(devc, 0.5);
-	devc->coupling = coupling[0];
-	devc->cur_rate = SR_MHZ(1);
-	devc->dso_probe_factor = 1;
-	devc->vdiv_idx = MSO_DEFAULT_VDIV_IDX;
-	devc->limit_samples = 0;
-	devc->limit_frames = 0;
-	devc->logic_threshold = ARRAY_SIZE(logic_thresholds) - 1;
-	devc->logic_threshold_value = logic_threshold_values[devc->logic_threshold];
-	mso_set_offset_value(devc, 0.0);
-
-	devc->protocol_trigger.spimode = 0;
-	for (i = 0; i < ARRAY_SIZE(devc->protocol_trigger.word); i++) {
-		devc->protocol_trigger.word[i] = 0;
-		devc->protocol_trigger.mask[i] = 0xff;
-	}
-
 	devc->serial = sr_serial_dev_inst_new(port_name, serialcomm);
 
-	sdi = g_malloc0(sizeof(*sdi));
-	sdi->status = SR_ST_INACTIVE;
-	sdi->vendor = g_strdup("Link Instruments");
-	sdi->model = g_strdup(model);
-	if (devc->have_calibration) {
-		sdi->version = g_strdup_printf("r%u", devc->hwrev);
-		sdi->serial_num = g_strdup_printf("%06u", devc->unit_serial);
-	} else if (serial_num) {
-		sdi->serial_num = g_strdup(serial_num);
-	}
+	sdi = mso_init_dev_inst(devc, product, serial_num, bcd_device,
+			port_name);
 	sdi->inst_type = SR_INST_SERIAL;
 	sdi->conn = devc->serial;
-	sdi->connection_id = g_strdup(port_name);
-	sdi->priv = devc;
 
 	g_free(product);
 	g_free(serial_num);
@@ -438,25 +465,72 @@ static GSList *scan_probe_port(struct sr_context *ctx, GSList *devices,
 		return devices;
 	}
 
-	cg = sr_channel_group_new(sdi, "LA", NULL);
-	for (i = 0; i < MSO_NUM_LOGIC_CHANNELS; i++) {
-		g_snprintf(channel_name, sizeof(channel_name), "D%u", i);
-		cg->channels = g_slist_append(cg->channels,
-				sr_channel_new(sdi, i, SR_CHANNEL_LOGIC, TRUE,
-					channel_name));
+	return g_slist_append(devices, sdi);
+}
+
+#ifdef HAVE_LIBUSB_1_0
+static GSList *scan_probe_usb(struct sr_context *ctx, GSList *devices,
+		const char *conn_spec)
+{
+	GSList *usb_devs, *l;
+	struct sr_usb_dev_inst *usb;
+	struct libusb_device_descriptor des;
+	libusb_device *dev;
+	char product_buf[128], serial_buf[128], conn_id[64];
+	const char *product, *serial_num;
+	uint16_t bcd_device;
+	struct dev_context *devc;
+	struct sr_dev_inst *sdi;
+
+	if (!ctx || !ctx->libusb_ctx)
+		return devices;
+
+	usb_devs = sr_usb_find(ctx->libusb_ctx, conn_spec);
+	for (l = usb_devs; l; l = l->next) {
+		usb = l->data;
+		product = NULL;
+		serial_num = NULL;
+		bcd_device = 0;
+
+		if (sr_usb_open(ctx->libusb_ctx, usb) == SR_OK) {
+			dev = libusb_get_device(usb->devhdl);
+			if (dev && libusb_get_device_descriptor(dev, &des) == 0) {
+				bcd_device = des.bcdDevice;
+				if (des.iProduct &&
+				    libusb_get_string_descriptor_ascii(
+					usb->devhdl, des.iProduct,
+					(unsigned char *)product_buf,
+					sizeof(product_buf)) > 0)
+					product = product_buf;
+				if (des.iSerialNumber &&
+				    libusb_get_string_descriptor_ascii(
+					usb->devhdl, des.iSerialNumber,
+					(unsigned char *)serial_buf,
+					sizeof(serial_buf)) > 0)
+					serial_num = serial_buf;
+			}
+			sr_usb_close(usb);
+		}
+
+		g_snprintf(conn_id, sizeof(conn_id), "usb/%u.%u",
+			   usb->bus, usb->address);
+
+		devc = g_malloc0(sizeof(*devc));
+		devc->usb = usb;
+		devc->sr_ctx = ctx;
+
+		sdi = mso_init_dev_inst(devc, product, serial_num, bcd_device,
+				conn_id);
+		sdi->inst_type = SR_INST_USB;
+		sdi->conn = usb;
+
+		devices = g_slist_append(devices, sdi);
 	}
-	devc->cg_logic = cg;
-
-	cg = sr_channel_group_new(sdi, "DSO", NULL);
-	devc->analog_channel = sr_channel_new(sdi, MSO_ANALOG_CHANNEL_INDEX,
-			SR_CHANNEL_ANALOG, TRUE, "A0");
-	cg->channels = g_slist_append(cg->channels, devc->analog_channel);
-	devc->cg_analog = cg;
-
-	devices = g_slist_append(devices, sdi);
+	g_slist_free(usb_devs);
 
 	return devices;
 }
+#endif
 
 static GSList *scan(struct sr_dev_driver *di, GSList *options)
 {
@@ -465,6 +539,10 @@ static GSList *scan(struct sr_dev_driver *di, GSList *options)
 	struct sr_config *src;
 	struct drv_context *drvc;
 	struct sr_context *ctx;
+#ifdef HAVE_LIBUSB_1_0
+	uint16_t vid, pid;
+	uint8_t bus, addr;
+#endif
 
 	devices = NULL;
 	conn = NULL;
@@ -485,8 +563,27 @@ static GSList *scan(struct sr_dev_driver *di, GSList *options)
 	}
 
 	if (conn) {
+#ifdef HAVE_LIBUSB_1_0
+		const char *usb_spec = conn;
+		if (g_ascii_strncasecmp(conn, "usb/", 4) == 0)
+			usb_spec = conn + 4;
+		vid = pid = 0;
+		bus = addr = 0;
+		if (g_ascii_strncasecmp(conn, "tcp-raw", 7) != 0 &&
+		    conn[0] != '/' &&
+		    sr_usb_split_conn(usb_spec, &vid, &pid, &bus, &addr) == SR_OK &&
+		    ((vid && pid) || (bus && addr))) {
+			sr_info("Probing direct USB %s.", usb_spec);
+			devices = scan_probe_usb(ctx, devices, usb_spec);
+		} else {
+			sr_info("Probing %s.", conn);
+			devices = scan_probe_port(ctx, devices, conn,
+					serialcomm, TRUE);
+		}
+#else
 		sr_info("Probing %s.", conn);
 		devices = scan_probe_port(ctx, devices, conn, serialcomm, TRUE);
+#endif
 	} else {
 		usb_ports = sr_serial_find_usb(USB_VENDOR, USB_PRODUCT);
 		for (l = usb_ports; l; l = l->next) {
@@ -495,6 +592,17 @@ static GSList *scan(struct sr_dev_driver *di, GSList *options)
 					serialcomm, FALSE);
 		}
 		g_slist_free_full(usb_ports, g_free);
+#ifdef HAVE_LIBUSB_1_0
+		/*
+		 * Fall back to direct libusb CP2103 access when no OS serial
+		 * VCP port is bound to 3195:f190 (e.g. macOS).
+		 */
+		if (!devices) {
+			sr_info("No serial port for %04x:%04x; probing direct "
+				"USB.", USB_VENDOR, USB_PRODUCT);
+			devices = scan_probe_usb(ctx, devices, "3195.f190");
+		}
+#endif
 	}
 
 	return std_scan_complete(di, devices);
@@ -507,30 +615,28 @@ static int dev_open(struct sr_dev_inst *sdi)
 
 	devc = sdi->priv;
 
-	if (std_serial_dev_open(sdi) != SR_OK)
+	if (mso_transport_open(sdi) != SR_OK)
 		return SR_ERR;
 
-	serial_flush(devc->serial);
+	mso_transport_flush(devc);
 
 	ret = mso_reset_adc(sdi);
 	if (ret != SR_OK)
 		goto error_close;
 
-	serial_flush(devc->serial);
+	mso_transport_flush(devc);
 
-	ret = mso_read_status(devc->serial, &devc->status);
-	if (ret != SR_OK) {
+	ret = mso_read_status(devc, &devc->status);
+	if (ret != SR_OK)
 		goto error_close;
-	}
 
 	ret = mso_reset_fsm(sdi);
-	if (ret != SR_OK) {
+	if (ret != SR_OK)
 		goto error_close;
-	}
 
 	return SR_OK;
 error_close:
-	std_serial_dev_close(sdi);
+	mso_transport_close(sdi);
 	return ret;
 }
 
@@ -542,7 +648,7 @@ static int dev_close(struct sr_dev_inst *sdi)
 	if (devc && devc->acq_running)
 		stop_acquisition(sdi);
 
-	return std_serial_dev_close(sdi);
+	return mso_transport_close(sdi);
 }
 
 static int config_get(uint32_t key, GVariant **data,
@@ -840,7 +946,7 @@ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 		return ret;
 	}
 
-	serial_flush(devc->serial);
+	mso_transport_flush(devc);
 
 	if (devc->coupling[0] == 'D')
 		devc->ctlbase1 |= BIT_CTL1_DC_COUPLING;
@@ -884,8 +990,7 @@ static int dev_acquisition_start(const struct sr_dev_inst *sdi)
 
 	std_session_send_df_header(sdi);
 
-	ret = serial_source_add(sdi->session, devc->serial, G_IO_IN,
-			MSO_POLL_TIMEOUT_MS, mso_receive_data, (void *)sdi);
+	ret = mso_transport_source_add(sdi);
 	if (ret != SR_OK) {
 		devc->acq_running = FALSE;
 		(void)mso_reset_fsm(sdi);

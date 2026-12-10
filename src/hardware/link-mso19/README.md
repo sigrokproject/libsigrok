@@ -31,6 +31,12 @@ make -j4
 sudo make install && sudo ldconfig
 ```
 
+### Platform / USB Driver Notes
+
+- **Linux:** Uses the kernel `cp210x` serial port (`/dev/ttyUSB*`) automatically when present, or falls back to direct `libusb` CP2103 access if no VCP port is bound.
+- **macOS:** No `/dev/cu.*` VCP driver is required. When no OS serial port is bound to `3195:f190`, the driver automatically falls back to communicating with the CP2103 directly over `libusb` (`conn=usb/<bus>.<addr>` or `conn=3195.f190`). Make sure `libsigrok` is built with `libusb-1.0` support (`brew install libusb`).
+- **Forcing direct USB:** You can explicitly select direct `libusb` mode on any platform with `--driver link-mso19:conn=3195.f190` (or `conn=usb/<bus>.<addr>`).
+
 ---
 
 ## Analog Input Range, Probe Factor & Vertical Offset
