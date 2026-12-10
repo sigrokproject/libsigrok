@@ -34,12 +34,47 @@
 #define USB_VENDOR		0x3195
 #define USB_PRODUCT		0xf190
 
-#define SERIALCOMM		"460800/8n1/flow=2"
+#define SERIALCOMM		"460800/8n1/dtr=0/rts=0"
 #define MSO_NUM_SAMPLES		1024
+#define MSO_FRAME_BYTES		(MSO_NUM_SAMPLES * 3)
 #define MSO_NUM_LOGIC_CHANNELS	8
+#define MSO_NUM_VDIV		8
+#define MSO_POLL_TIMEOUT_MS	5
+#define MSO_AC_SETTLE_US	(320 * 1000)
+/* Channel index of A0. D0-D7 use indices 0-7 (= LA bit positions). */
+#define MSO_ANALOG_CHANNEL_INDEX	MSO_NUM_LOGIC_CHANNELS
 
-#define CG_IS_DIGITAL(cg) (cg && cg->name[0] == 'L')
-#define CG_IS_ANALOG(cg) (cg && cg->name[0] == 'D')
+#define CG_IS_DIGITAL(devc, cg) ((cg) && (cg) == (devc)->cg_logic)
+#define CG_IS_ANALOG(devc, cg) ((cg) && (cg) == (devc)->cg_analog)
+
+enum {
+	TRIGGER_SOURCE_AUTO = 0,
+	TRIGGER_SOURCE_DSO,
+	TRIGGER_SOURCE_LA,
+};
+
+enum {
+	TRIGGER_SLOPE_RISING = 0,
+	TRIGGER_SLOPE_FALLING,
+	TRIGGER_SLOPE_F_T = 0,
+	TRIGGER_SLOPE_T_F,
+};
+
+/*
+ * Hardware generations sharing USB VID:PID 3195:f190. The variant selects
+ * the sample clock divider table (see rate maps in protocol.c).
+ */
+enum mso_hw_variant {
+	MSO_HW_MSO19 = 1,	/* Original MSO-19 (bcdDevice < 3.20) */
+	MSO_HW_MSO19_2,		/* MSO-19.2 gray label (bcdDevice 3.2x) */
+	MSO_HW_MSO19_3,		/* MSO-19.3 blue label (bcdDevice >= 3.30) */
+};
+
+struct rate_map {
+	uint64_t rate;
+	uint16_t val;
+	uint8_t slowmode;
+};
 
 /* Structure for the pattern generator state */
 struct mso_patgen {
@@ -75,14 +110,27 @@ struct dev_context {
 	/* info */
 	uint8_t hwmodel;
 	uint8_t hwrev;
+	uint32_t unit_serial;
+	gboolean have_calibration;
+	enum mso_hw_variant hw_variant;
+	uint16_t bcd_device;	/* USB bcdDevice, 0 if unknown */
+	const struct rate_map *rate_table;
+	size_t rate_table_len;
 	struct sr_serial_dev_inst *serial;
-//      uint8_t num_sample_rates;
-	/* calibration */
+	struct sr_channel_group *cg_analog;
+	struct sr_channel_group *cg_logic;
+	struct sr_channel *analog_channel;
+	/* calibration (<= 100 MSa/s and 200 MSa/s) */
 	double vbit;
 	uint16_t dac_offset;
 	double offset_vbit;
+	double vbit200;
+	uint16_t dac_offset200;
+	double offset_vbit200;
 	uint64_t limit_samples;
+	uint64_t limit_frames;
 	uint64_t num_samples;
+	uint64_t num_frames;
 
 	/* register cache */
 	uint8_t ctlbase1;
@@ -94,11 +142,20 @@ struct dev_context {
 	uint16_t logic_threshold_value;
 	uint64_t cur_rate;
 	const char *coupling;
-	uint16_t dso_probe_factor;
+	uint64_t dso_probe_factor;
+	unsigned int vdiv_idx;
+	uint64_t capture_ratio;
 	uint8_t trigger_source;
 	uint8_t dso_trigger_slope;
 	uint8_t trigger_outsrc;
 	uint8_t la_trigger_slope;
+	/* Effective per-acquisition trigger settings */
+	gboolean use_trigger;
+	gboolean logic_enabled;
+	gboolean analog_enabled;
+	uint8_t eff_trigger_source;
+	uint8_t eff_dso_trigger_slope;
+	uint8_t eff_la_trigger_slope;
 	uint8_t la_trigger;
 	uint8_t la_trigger_mask;
 	double horiz_triggerpos;
@@ -109,8 +166,13 @@ struct dev_context {
 	uint16_t dso_offset_value;
 	uint16_t dso_trigger_width;
 	struct mso_prototrig protocol_trigger;
+	gboolean acq_running;
+	gboolean reading_buffer;
+	gboolean status_pending;
+	char hw_coupling;
+	int64_t frame_start_us;
 	uint16_t buffer_n;
-	char buffer[4096];
+	uint8_t buffer[MSO_FRAME_BYTES];
 };
 
 /* from api.c */
@@ -118,19 +180,29 @@ SR_PRIV uint8_t mso_calc_trigger_register(struct dev_context *devc,
 		uint16_t threshold_value);
 
 /* from protocol.c */
+SR_PRIV void mso_apply_default_calibration(struct dev_context *devc);
 SR_PRIV int mso_parse_serial(const char *serial_num, const char *product,
 			     struct dev_context *ctx);
+SR_PRIV double mso_active_vbit(const struct dev_context *devc);
+SR_PRIV uint16_t mso_active_dac_offset(const struct dev_context *devc);
+SR_PRIV double mso_active_offset_vbit(const struct dev_context *devc);
+SR_PRIV int mso_request_status(struct sr_serial_dev_inst *serial);
 SR_PRIV int mso_read_status(struct sr_serial_dev_inst *serial,
 			    uint8_t *status);
 SR_PRIV int mso_reset_adc(const struct sr_dev_inst *sdi);
-SR_PRIV int mso_clkrate_out(struct sr_serial_dev_inst *serial, uint16_t val);
-SR_PRIV int mso_configure_rate(const struct sr_dev_inst *sdi, uint32_t rate);
+SR_PRIV const char *mso_select_hw_variant(struct dev_context *devc,
+		const char *product, uint16_t bcd_device);
+SR_PRIV gboolean mso_rate_supported(const struct dev_context *devc,
+		uint64_t rate);
+SR_PRIV GVariant *mso_samplerates_list(const struct dev_context *devc);
+SR_PRIV int mso_configure_rate(const struct sr_dev_inst *sdi, uint64_t rate);
 SR_PRIV int mso_receive_data(int fd, int revents, void *cb_data);
 SR_PRIV int mso_configure_trigger(const struct sr_dev_inst *sdi);
 SR_PRIV int mso_configure_threshold_level(const struct sr_dev_inst *sdi);
-SR_PRIV int mso_read_buffer(struct sr_dev_inst *sdi);
+SR_PRIV int mso_read_buffer(const struct sr_dev_inst *sdi);
 SR_PRIV int mso_arm(const struct sr_dev_inst *sdi);
-SR_PRIV int mso_force_capture(struct sr_dev_inst *sdi);
+SR_PRIV int mso_start_frame(const struct sr_dev_inst *sdi);
+SR_PRIV int mso_force_capture(const struct sr_dev_inst *sdi);
 SR_PRIV int mso_dac_out(const struct sr_dev_inst *sdi, uint16_t val);
 SR_PRIV int mso_reset_fsm(const struct sr_dev_inst *sdi);
 
@@ -156,6 +228,20 @@ SR_PRIV void stop_acquisition(const struct sr_dev_inst *sdi);
 #define REG_DAC_LSB		13
 /* possibly bank agnostic: */
 #define REG_CTL1		14
+
+/* bank 1 registers (pattern generator - documented for future reference) */
+#define REG_PATGEN_CLOCK1	2
+#define REG_PATGEN_CLOCK2	3
+#define REG_PATGEN_START_L	4
+#define REG_PATGEN_START_H	5
+#define REG_PATGEN_END_L	6
+#define REG_PATGEN_END_H	7
+#define REG_PATGEN_CFG		8
+#define REG_PATGEN_TRIG		9
+#define REG_PATGEN_WORD		10
+#define REG_PATGEN_IO		11
+#define REG_PATGEN_LOOPS	12
+#define REG_PATGEN_MASK		13
 
 /* bank 2 registers (SPI/I2C protocol trigger) */
 #define REG_PT_WORD(x)		(x)
@@ -222,34 +308,5 @@ enum {
 /* bits - REG_CTL2 */
 #define BITS_CTL2_BANK(x)	(x & 0x3)
 #define BIT_CTL2_SLOWMODE	(1 << 5)
-
-struct rate_map {
-	uint32_t rate;
-	uint16_t val;
-	uint8_t slowmode;
-};
-
-static const struct rate_map rate_map[] = {
-	{ SR_MHZ(200), 0x0205, 0 },
-	{ SR_MHZ(100), 0x0105, 0 },
-	{ SR_MHZ(50),  0x0005, 0 },
-	{ SR_MHZ(20),  0x0303, 0 },
-	{ SR_MHZ(10),  0x0308, 0 },
-	{ SR_MHZ(5),   0x0312, 0 },
-	{ SR_MHZ(2),   0x0330, 0 },
-	{ SR_MHZ(1),   0x0362, 0 },
-	{ SR_KHZ(500), 0x03c6, 0 },
-	{ SR_KHZ(200), 0x07f2, 0 },
-	{ SR_KHZ(100), 0x0fe6, 0 },
-	{ SR_KHZ(50),  0x1fce, 0 },
-	{ SR_KHZ(20),  0x4f86, 0 },
-	{ SR_KHZ(10),  0x9f0e, 0 },
-	{ SR_KHZ(5),   0x03c7, 0x20 },
-	{ SR_KHZ(2),   0x07f3, 0x20 },
-	{ SR_KHZ(1),   0x0fe7, 0x20 },
-	{ SR_HZ(500),  0x1fcf, 0x20 },
-	{ SR_HZ(200),  0x4f87, 0x20 },
-	{ SR_HZ(100),  0x9f0f, 0x20 },
-};
 
 #endif
