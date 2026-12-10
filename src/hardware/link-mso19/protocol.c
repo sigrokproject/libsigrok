@@ -200,7 +200,7 @@ SR_PRIV int mso_transport_open(struct sr_dev_inst *sdi)
 
 #ifdef HAVE_LIBUSB_1_0
 	if (devc->usb) {
-		int ret;
+		int ret, cfg;
 
 		if (!devc->sr_ctx || !devc->sr_ctx->libusb_ctx)
 			return SR_ERR_ARG;
@@ -211,6 +211,23 @@ SR_PRIV int mso_transport_open(struct sr_dev_inst *sdi)
 
 		(void)libusb_set_auto_detach_kernel_driver(
 			devc->usb->devhdl, 1);
+
+		/*
+		 * On macOS, unclaimed vendor-specific USB devices may start
+		 * unconfigured (cfg == 0); select configuration 1 before
+		 * claiming interface 0.
+		 */
+		cfg = 0;
+		if (libusb_get_configuration(devc->usb->devhdl, &cfg) == 0 &&
+		    cfg != 1) {
+			ret = libusb_set_configuration(devc->usb->devhdl, 1);
+			if (ret != 0) {
+				sr_err("Failed to set USB configuration 1: %s.",
+				       libusb_error_name(ret));
+				sr_usb_close(devc->usb);
+				return SR_ERR_IO;
+			}
+		}
 
 		ret = libusb_claim_interface(devc->usb->devhdl,
 				CP210X_INTERFACE);
@@ -316,7 +333,7 @@ SR_PRIV int mso_transport_source_add(const struct sr_dev_inst *sdi)
 
 #ifdef HAVE_LIBUSB_1_0
 	if (devc->usb)
-		return sr_session_source_add(sdi->session, -1, 0,
+		return sr_session_fd_source_add(sdi->session, devc, -1, 0,
 				MSO_POLL_TIMEOUT_MS, mso_receive_data,
 				(void *)sdi);
 #endif
@@ -336,7 +353,7 @@ SR_PRIV void mso_transport_source_remove(const struct sr_dev_inst *sdi)
 
 #ifdef HAVE_LIBUSB_1_0
 	if (devc->usb)
-		sr_session_source_remove(sdi->session, -1);
+		sr_session_source_remove_internal(sdi->session, devc);
 #endif
 }
 

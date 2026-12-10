@@ -244,14 +244,14 @@ static void mso_set_offset_value(struct dev_context *devc, double offset)
 	mso_set_trigger_level(devc, devc->dso_trigger_level);
 }
 
-static int mso_probe_handshake(const struct sr_dev_inst *sdi)
+static int mso_probe_handshake(struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc;
 	int ret;
 
 	devc = sdi->priv;
 
-	if (serial_open(devc->serial, SERIAL_RDWR) != SR_OK)
+	if (mso_transport_open(sdi) != SR_OK)
 		return SR_ERR;
 
 	mso_transport_flush(devc);
@@ -260,7 +260,7 @@ static int mso_probe_handshake(const struct sr_dev_inst *sdi)
 		mso_transport_flush(devc);
 		ret = mso_read_status(devc, &devc->status);
 	}
-	serial_close(devc->serial);
+	mso_transport_close(sdi);
 
 	return ret;
 }
@@ -268,19 +268,18 @@ static int mso_probe_handshake(const struct sr_dev_inst *sdi)
 /*
  * Read the USB bcdDevice (device release number) of the CP2103 behind a
  * serial port. libserialport does not expose it, so look the device up via
- * libusb: first by exact USB bus/address (Linux), and if libserialport does
- * not provide bus/address (Windows / macOS VCP), fall back to matching
- * 3195:f190 by iSerial or unambiguous bcdDevice from cached hub descriptors.
- * Returns 0 if unavailable or ambiguous.
+ * libusb: prefer an exact USB bus/address match (Linux), and fall back to an
+ * unambiguous bcdDevice from cached hub descriptors whenever bus/address is
+ * unavailable (macOS) or uses different numbering (Windows, where
+ * libserialport adds +1 to DeviceAddress vs. libusb). Returns 0 if
+ * unavailable or ambiguous.
  */
 static uint16_t mso_read_bcd_device(struct sr_context *ctx,
-		const struct sp_port *port, const char *serial_num)
+		const struct sp_port *port)
 {
 #ifdef HAVE_LIBUSB_1_0
 	libusb_device **devlist;
-	libusb_device_handle *hdl;
 	struct libusb_device_descriptor des;
-	char usb_serial[128];
 	ssize_t i, n;
 	int bus, address;
 	gboolean have_bus_addr, ambiguous;
@@ -305,27 +304,11 @@ static uint16_t mso_read_bcd_device(struct sr_context *ctx,
 		    des.idVendor != USB_VENDOR || des.idProduct != USB_PRODUCT)
 			continue;
 
-		if (have_bus_addr) {
-			if (libusb_get_bus_number(devlist[i]) == bus &&
-			    libusb_get_device_address(devlist[i]) == address) {
-				bcd = des.bcdDevice;
-				break;
-			}
-			continue;
-		}
-
-		if (serial_num && des.iSerialNumber &&
-		    libusb_open(devlist[i], &hdl) == 0) {
-			if (libusb_get_string_descriptor_ascii(hdl,
-				des.iSerialNumber,
-				(unsigned char *)usb_serial,
-				sizeof(usb_serial)) > 0 &&
-			    strcmp(usb_serial, serial_num) == 0) {
-				bcd = des.bcdDevice;
-				libusb_close(hdl);
-				break;
-			}
-			libusb_close(hdl);
+		if (have_bus_addr &&
+		    libusb_get_bus_number(devlist[i]) == bus &&
+		    libusb_get_device_address(devlist[i]) == address) {
+			bcd = des.bcdDevice;
+			break;
 		}
 
 		if (fallback_bcd == 0)
@@ -335,14 +318,13 @@ static uint16_t mso_read_bcd_device(struct sr_context *ctx,
 	}
 	libusb_free_device_list(devlist, 1);
 
-	if (bcd == 0 && !have_bus_addr && !ambiguous)
+	if (bcd == 0 && !ambiguous)
 		bcd = fallback_bcd;
 
 	return bcd;
 #else
 	(void)ctx;
 	(void)port;
-	(void)serial_num;
 
 	return 0;
 #endif
@@ -467,7 +449,7 @@ static GSList *scan_probe_port(struct sr_context *ctx, GSList *devices,
 			tmp = sp_get_port_usb_serial(port);
 			if (tmp)
 				serial_num = g_strdup(tmp);
-			bcd_device = mso_read_bcd_device(ctx, port, serial_num);
+			bcd_device = mso_read_bcd_device(ctx, port);
 		} else if (!explicit_conn) {
 			sp_free_port(port);
 			return devices;
@@ -530,25 +512,37 @@ static GSList *scan_probe_usb(struct sr_context *ctx, GSList *devices,
 		serial_num = NULL;
 		bcd_device = 0;
 
-		if (sr_usb_open(ctx->libusb_ctx, usb) == SR_OK) {
-			dev = libusb_get_device(usb->devhdl);
-			if (dev && libusb_get_device_descriptor(dev, &des) == 0) {
-				bcd_device = des.bcdDevice;
-				if (des.iProduct &&
-				    libusb_get_string_descriptor_ascii(
-					usb->devhdl, des.iProduct,
-					(unsigned char *)product_buf,
-					sizeof(product_buf)) > 0)
-					product = product_buf;
-				if (des.iSerialNumber &&
-				    libusb_get_string_descriptor_ascii(
-					usb->devhdl, des.iSerialNumber,
-					(unsigned char *)serial_buf,
-					sizeof(serial_buf)) > 0)
-					serial_num = serial_buf;
-			}
-			sr_usb_close(usb);
+		if (sr_usb_open(ctx->libusb_ctx, usb) != SR_OK) {
+			sr_dbg("Skipping unopenable USB device %u.%u.",
+			       usb->bus, usb->address);
+			sr_usb_dev_inst_free(usb);
+			continue;
 		}
+
+		dev = libusb_get_device(usb->devhdl);
+		if (!dev || libusb_get_device_descriptor(dev, &des) != 0 ||
+		    des.idVendor != USB_VENDOR || des.idProduct != USB_PRODUCT) {
+			sr_dbg("Skipping non-MSO-19 USB device %u.%u.",
+			       usb->bus, usb->address);
+			sr_usb_close(usb);
+			sr_usb_dev_inst_free(usb);
+			continue;
+		}
+
+		bcd_device = des.bcdDevice;
+		if (des.iProduct &&
+		    libusb_get_string_descriptor_ascii(
+			usb->devhdl, des.iProduct,
+			(unsigned char *)product_buf,
+			sizeof(product_buf)) > 0)
+			product = product_buf;
+		if (des.iSerialNumber &&
+		    libusb_get_string_descriptor_ascii(
+			usb->devhdl, des.iSerialNumber,
+			(unsigned char *)serial_buf,
+			sizeof(serial_buf)) > 0)
+			serial_num = serial_buf;
+		sr_usb_close(usb);
 
 		g_snprintf(conn_id, sizeof(conn_id), "usb/%u.%u",
 			   usb->bus, usb->address);
