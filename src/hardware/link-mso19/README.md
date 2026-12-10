@@ -63,37 +63,41 @@ Link Instruments shipped several generations of the MSO-19 under the same USB `V
 
 | Version | Identification | `iSerial` Format | Clock Divider Table | Driver Status |
 | :--- | :--- | :--- | :--- | :--- |
-| **MSO-19** (original) | `iProduct` `"MSO-19 Link Instruments"`, sigrok wiki example shows `bcdDevice 3.10` | 19-digit | 100 MHz base (same as MSO-19.2) | Supported (untested) |
-| **MSO-19.2** (gray label), 19-digit `iSerial` | `iProduct` `"MSO-19 Link Instruments "`, tested unit reports `bcdDevice 3.20` | 19-digit | 100 MHz base | **Supported & tested** |
-| **MSO-19.2** (gray label), extended `iSerial` | As above | 30-digit (adds 200 MSa/s calibration block) | 100 MHz base | Parsed (untested) |
-| **MSO-19.3** (blue label) | `iProduct` reportedly contains `"REV_03"` | Unknown (assumed 19/30-digit) | Possibly 200 MHz base (see below) | Detected with warning only; **not supported** |
+| **MSO-19** (original / `.1`) | `bcdDevice < 3.20` (sigrok wiki example shows `3.10`, `iProduct` `"MSO-19 Link Instruments"`) | 19-digit | 100 MHz base (`rate_map_100mhz`, 20 rates: `100 Hz`–`200 MSa/s`) | Auto-detected (untested) |
+| **MSO-19.2** (gray label), 19-digit `iSerial` | `bcdDevice 3.2x` (`3.20` on tested unit) or `iProduct` containing `"REV_02"` / `"19.2"` | 19-digit | 100 MHz base (`rate_map_100mhz`, 20 rates: `100 Hz`–`200 MSa/s`) | **Auto-detected & tested** |
+| **MSO-19.2** (gray label), extended `iSerial` | As above | 30-digit (adds 200 MSa/s calibration block) | 100 MHz base (`rate_map_100mhz`, 20 rates: `100 Hz`–`200 MSa/s`) | Auto-detected & parsed (untested) |
+| **MSO-19.3** (blue label) | `iProduct` containing `"REV_03"` / `"19.3"` or `bcdDevice >= 3.30` | 19- or 30-digit | 200 MHz base (`rate_map_200mhz`, 19 rates: `200 Hz`–`200 MSa/s`) | Auto-detected with warning (untested) |
 
-### 3.1 What the Driver Handles
+### 3.1 What the Driver Handles Automatically
+
+- **Hardware generation (`MSO-19`, `MSO-19.2`, `MSO-19.3`) detection:** During `scan()`, the driver reads the CP2103 USB `bcdDevice` descriptor via `libusb` (falling back to `iProduct` and defaulting to `MSO-19.2` when USB descriptors are unavailable, e.g. over `tcp-raw` or a serial forwarder):
+  1. `iProduct` containing `"REV_03"` or `"19.3"` -> `MSO-19.3`
+  2. `iProduct` containing `"REV_02"` or `"19.2"` -> `MSO-19.2`
+  3. `bcdDevice >= 3.30` -> `MSO-19.3`
+  4. `bcdDevice` in `3.20..3.29` -> `MSO-19.2`
+  5. `bcdDevice < 3.20` (non-zero, e.g. `3.10`) -> `MSO-19`
+- **Per-variant clock divider tables (`rate_map_100mhz` vs. `rate_map_200mhz`):**
+  - `MSO-19` and `MSO-19.2` use the 20-entry **100 MHz** base-clock divider table (`100 Hz`–`200 MSa/s`) captured from the vendor software. On the tested MSO-19.2 unit, slow-mode timing was verified at `2 kHz` (`0x07f3` + `BIT_CTL2_SLOWMODE`): the pre-trigger and post-trigger fill phases each took ~`258 ms` for 512 samples (theoretical `256 ms`).
+  - `MSO-19.3` automatically switches to the 19-entry **200 MHz** base-clock divider table (`200 Hz`–`200 MSa/s`, `100 Hz` omitted) from `CalcRateMSBLSB()` in Link Instruments' `mso19fcgi` (`PiMSO19`) reference code and logs an `sr_warn()` noting that `MSO-19.3` hardware is untested:
+
+    | Rate | `MSO-19` / `MSO-19.2` (`rate_map_100mhz`) | `MSO-19.3` (`rate_map_200mhz`, `mso19fcgi`) |
+    | :--- | :---: | :---: |
+    | 200 MSa/s | `0x0205` | `0x0205` |
+    | 100 MSa/s | `0x0105` | `0x0103` |
+    | 50 MSa/s | `0x0005` | `0x0302` |
+    | 20 MSa/s | `0x0303` | `0x0308` |
+    | 10 MSa/s | `0x0308` | `0x0312` |
+    | 5 MSa/s | `0x0312` | `0x0326` |
+    | 1 MSa/s | `0x0362` | `0x03c6` |
+    | Slowest | `100 Hz` (`0x9f0f`, slow mode) | `200 Hz` (`0x9f0e`, slow mode) |
 
 - **19-digit vs. 30-digit `iSerial` calibration:** Both lengths are parsed. When the extended block is present and non-zero, `vbit200`, `dac_offset200`, and `offset_vbit200` are used automatically whenever the samplerate is `200 MSa/s`; otherwise the standard constants are used at all rates (matching `Parse19Sn()` in `mso19fcgi`).
-- **100 MHz base-clock divider table:** The `rate_map` in `protocol.c` was taken from USB captures of the vendor software on MSO-19/MSO-19.2 hardware. On the tested MSO-19.2 unit, slow-mode timing was checked at `2 kHz` (`0x07f3` + `BIT_CTL2_SLOWMODE`): the pre-trigger and post-trigger fill phases each took ~`258 ms` for 512 samples (theoretical `256 ms`). Fast-mode rates were not independently timed.
-- **MSO-19.3 detection:** If `iProduct` contains `"REV_03"` or `"19.3"`, the driver reports the model as `MSO-19.3` and logs a warning that the driver targets MSO-19.2. No other behavior changes.
 
-### 3.2 Known Differences Not Handled
+### 3.2 Remaining Unverified Assumptions & Limitations
 
-1. **MSO-19.3 (blue label) clock divider table.** Link Instruments' 2015 `mso19fcgi` (PiMSO19) reference code uses a different divider table that appears to assume a **200 MHz** base clock, e.g.:
-
-   | Rate | MSO-19.2 `rate_map` (this driver) | `mso19fcgi` table |
-   | :--- | :---: | :---: |
-   | 100 MSa/s | `0x0105` | `0x0103` |
-   | 50 MSa/s | `0x0005` | `0x0302` |
-   | 20 MSa/s | `0x0303` | `0x0308` |
-   | 10 MSa/s | `0x0308` | `0x0312` |
-   | 1 MSa/s | `0x0362` | `0x03c6` |
-   | Slowest | `100 Hz` (`0x9f0f`, slow mode) | `200 Hz` (`0x9f0e`, slow mode) |
-
-   It is not confirmed which hardware revision `mso19fcgi` targets; it may be the MSO-19.3 or a later firmware. If an MSO-19.3 does use a 200 MHz base clock, this driver would sample at roughly **twice** the requested rate on that hardware (and timestamps would be off by 2×). A future change could select the table based on `iProduct` / `bcdDevice`, but this requires testing on an MSO-19.3.
-
-2. **Early MSO-19 slow-mode rates.** A comment preserved from the original vendor application logic notes that units whose `iProduct` does not contain `"REV_02"` or `"REV_03"` exposed only 16 samplerates in the vendor GUI (versus 22 for REV_02/REV_03). It is unknown whether the earliest units lack the `BIT_CTL2_SLOWMODE` rates (`100 Hz`–`5 kHz`). The driver currently offers all 20 rates on every unit.
-
-3. **`bcdDevice` is not used.** The CP2103 `bcdDevice` field (`3.10` on the wiki example, `3.20` on the tested MSO-19.2) may distinguish revisions, but its mapping to hardware versions is not documented and is not read by the driver.
-
-4. **200 MSa/s accuracy without extended calibration.** On the tested 19-digit unit (no 200 MSa/s calibration block), a DC reading at `200 MSa/s` was ~3% higher than at `<= 100 MSa/s` (where it was within 1%). This is expected since the 105 MSPS KAD2710C-10 ADC is overclocked at 200 MSa/s; units with the extended `iSerial` block should compensate for this.
+1. **MSO-19.3 `bcdDevice` threshold and clock table pairing.** `3.10` (sigrok wiki unit) and `3.20` (tested MSO-19.2) have been observed on real hardware, whereas the `bcdDevice >= 3.30` threshold for `MSO-19.3` and the pairing of `mso19fcgi`'s 200 MHz divider table with `MSO-19.3` have not yet been verified on physical blue-label hardware.
+2. **Early MSO-19 slow-mode rates.** A comment preserved from the original vendor application logic notes that units whose `iProduct` does not contain `"REV_02"` or `"REV_03"` exposed only 16 samplerates in the vendor GUI (versus 22 for `REV_02`/`REV_03`). It is unknown whether the earliest `bcdDevice 3.10` units lack the `BIT_CTL2_SLOWMODE` rates (`100 Hz`–`5 kHz`). The driver currently offers all 20 `rate_map_100mhz` rates on both `MSO-19` and `MSO-19.2`.
+3. **200 MSa/s accuracy without extended calibration.** On the tested 19-digit MSO-19.2 unit (no 200 MSa/s calibration block), a DC reading at `200 MSa/s` was ~3% higher than at `<= 100 MSa/s` (where it was within 1%), likely because the 105 MSPS KAD2710C-10 ADC is overclocked or CPLD-interleaved at `200 MSa/s`; units with the 30-digit extended `iSerial` block store separate constants to compensate for this.
 
 ---
 

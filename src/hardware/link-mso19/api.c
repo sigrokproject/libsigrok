@@ -265,14 +265,61 @@ static int mso_probe_handshake(const struct sr_dev_inst *sdi)
 	return ret;
 }
 
-static GSList *scan_probe_port(GSList *devices, const char *port_name,
-		const char *serialcomm, gboolean explicit_conn)
+/*
+ * Read the USB bcdDevice (device release number) of the CP2103 behind a
+ * serial port. libserialport does not expose it, so look the device up by
+ * bus/address via libusb. Returns 0 if unavailable.
+ */
+static uint16_t mso_read_bcd_device(struct sr_context *ctx,
+		const struct sp_port *port)
+{
+#ifdef HAVE_LIBUSB_1_0
+	libusb_device **devlist;
+	struct libusb_device_descriptor des;
+	ssize_t i, n;
+	int bus, address;
+	uint16_t bcd;
+
+	bcd = 0;
+	if (!ctx || !ctx->libusb_ctx || !port)
+		return 0;
+	if (sp_get_port_usb_bus_address(port, &bus, &address) != SP_OK)
+		return 0;
+
+	n = libusb_get_device_list(ctx->libusb_ctx, &devlist);
+	if (n < 0)
+		return 0;
+
+	for (i = 0; i < n; i++) {
+		if (libusb_get_bus_number(devlist[i]) != bus ||
+		    libusb_get_device_address(devlist[i]) != address)
+			continue;
+		if (libusb_get_device_descriptor(devlist[i], &des) == 0 &&
+		    des.idVendor == USB_VENDOR && des.idProduct == USB_PRODUCT)
+			bcd = des.bcdDevice;
+		break;
+	}
+	libusb_free_device_list(devlist, 1);
+
+	return bcd;
+#else
+	(void)ctx;
+	(void)port;
+
+	return 0;
+#endif
+}
+
+static GSList *scan_probe_port(struct sr_context *ctx, GSList *devices,
+		const char *port_name, const char *serialcomm,
+		gboolean explicit_conn)
 {
 	struct sp_port *port;
 	int usb_vid, usb_pid;
 	gboolean usb_matched;
 	char *product, *serial_num;
-	const char *tmp;
+	const char *tmp, *model;
+	uint16_t bcd_device;
 	struct dev_context *devc;
 	struct sr_dev_inst *sdi;
 	unsigned int i;
@@ -283,6 +330,7 @@ static GSList *scan_probe_port(GSList *devices, const char *port_name,
 	usb_matched = FALSE;
 	product = NULL;
 	serial_num = NULL;
+	bcd_device = 0;
 
 	if (g_ascii_strncasecmp(port_name, "tcp-raw", 7) != 0 &&
 	    sp_get_port_by_name(port_name, &port) == SP_OK) {
@@ -306,6 +354,7 @@ static GSList *scan_probe_port(GSList *devices, const char *port_name,
 			tmp = sp_get_port_usb_serial(port);
 			if (tmp)
 				serial_num = g_strdup(tmp);
+			bcd_device = mso_read_bcd_device(ctx, port);
 		} else if (!explicit_conn) {
 			sp_free_port(port);
 			return devices;
@@ -323,11 +372,14 @@ static GSList *scan_probe_port(GSList *devices, const char *port_name,
 	 * iSerial is unavailable (e.g., PTY or serial forwarder).
 	 */
 	if (!serial_num || mso_parse_serial(serial_num, product, devc) != SR_OK) {
-		sr_warn("Could not read MSO-19.2 calibration from USB iSerial "
+		sr_warn("Could not read MSO-19 calibration from USB iSerial "
 			"on %s (%s); using default calibration constants.",
 			port_name, serial_num ? serial_num : "unavailable");
 		mso_apply_default_calibration(devc);
 	}
+
+	/* Must precede any samplerate setup: selects the divider table. */
+	model = mso_select_hw_variant(devc, product, bcd_device);
 
 	devc->ctlbase1 = BIT_CTL1_ADC_ENABLE;
 	devc->trigger_source = TRIGGER_SOURCE_AUTO;
@@ -356,10 +408,7 @@ static GSList *scan_probe_port(GSList *devices, const char *port_name,
 	sdi = g_malloc0(sizeof(*sdi));
 	sdi->status = SR_ST_INACTIVE;
 	sdi->vendor = g_strdup("Link Instruments");
-	if (product && (strstr(product, "REV_03") || strstr(product, "19.3")))
-		sdi->model = g_strdup("MSO-19.3");
-	else
-		sdi->model = g_strdup("MSO-19.2");
+	sdi->model = g_strdup(model);
 	if (devc->have_calibration) {
 		sdi->version = g_strdup_printf("r%u", devc->hwrev);
 		sdi->serial_num = g_strdup_printf("%06u", devc->unit_serial);
@@ -414,10 +463,14 @@ static GSList *scan(struct sr_dev_driver *di, GSList *options)
 	GSList *devices, *usb_ports, *l;
 	const char *conn, *serialcomm;
 	struct sr_config *src;
+	struct drv_context *drvc;
+	struct sr_context *ctx;
 
 	devices = NULL;
 	conn = NULL;
 	serialcomm = SERIALCOMM;
+	drvc = di->context;
+	ctx = drvc ? drvc->sr_ctx : NULL;
 
 	for (l = options; l; l = l->next) {
 		src = l->data;
@@ -433,12 +486,12 @@ static GSList *scan(struct sr_dev_driver *di, GSList *options)
 
 	if (conn) {
 		sr_info("Probing %s.", conn);
-		devices = scan_probe_port(devices, conn, serialcomm, TRUE);
+		devices = scan_probe_port(ctx, devices, conn, serialcomm, TRUE);
 	} else {
 		usb_ports = sr_serial_find_usb(USB_VENDOR, USB_PRODUCT);
 		for (l = usb_ports; l; l = l->next) {
 			sr_info("Probing USB port %s.", (const char *)l->data);
-			devices = scan_probe_port(devices, l->data,
+			devices = scan_probe_port(ctx, devices, l->data,
 					serialcomm, FALSE);
 		}
 		g_slist_free_full(usb_ports, g_free);
@@ -590,7 +643,7 @@ static int config_set(uint32_t key, GVariant *data,
 	switch (key) {
 	case SR_CONF_SAMPLERATE:
 		tmp_u64 = g_variant_get_uint64(data);
-		if (!mso_rate_supported(tmp_u64)) {
+		if (!mso_rate_supported(devc, tmp_u64)) {
 			sr_err("Unsupported samplerate %" PRIu64 " Hz.", tmp_u64);
 			return SR_ERR_ARG;
 		}
@@ -721,7 +774,7 @@ static int config_list(uint32_t key, GVariant **data,
 			return SR_ERR_NA;
 		break;
 	case SR_CONF_SAMPLERATE:
-		*data = mso_samplerates_list();
+		*data = mso_samplerates_list(sdi ? sdi->priv : NULL);
 		break;
 	case SR_CONF_VDIV:
 		if (!CG_IS_ANALOG(devc, cg))

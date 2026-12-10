@@ -60,6 +60,22 @@ enum {
 	TRIGGER_SLOPE_T_F,
 };
 
+/*
+ * Hardware generations sharing USB VID:PID 3195:f190. The variant selects
+ * the sample clock divider table (see rate maps in protocol.c).
+ */
+enum mso_hw_variant {
+	MSO_HW_MSO19 = 1,	/* Original MSO-19 (bcdDevice < 3.20) */
+	MSO_HW_MSO19_2,		/* MSO-19.2 gray label (bcdDevice 3.2x) */
+	MSO_HW_MSO19_3,		/* MSO-19.3 blue label (bcdDevice >= 3.30) */
+};
+
+struct rate_map {
+	uint64_t rate;
+	uint16_t val;
+	uint8_t slowmode;
+};
+
 /* Structure for the pattern generator state */
 struct mso_patgen {
 	/* Pattern generator clock config */
@@ -96,6 +112,10 @@ struct dev_context {
 	uint8_t hwrev;
 	uint32_t unit_serial;
 	gboolean have_calibration;
+	enum mso_hw_variant hw_variant;
+	uint16_t bcd_device;	/* USB bcdDevice, 0 if unknown */
+	const struct rate_map *rate_table;
+	size_t rate_table_len;
 	struct sr_serial_dev_inst *serial;
 	struct sr_channel_group *cg_analog;
 	struct sr_channel_group *cg_logic;
@@ -170,8 +190,11 @@ SR_PRIV int mso_request_status(struct sr_serial_dev_inst *serial);
 SR_PRIV int mso_read_status(struct sr_serial_dev_inst *serial,
 			    uint8_t *status);
 SR_PRIV int mso_reset_adc(const struct sr_dev_inst *sdi);
-SR_PRIV gboolean mso_rate_supported(uint64_t rate);
-SR_PRIV GVariant *mso_samplerates_list(void);
+SR_PRIV const char *mso_select_hw_variant(struct dev_context *devc,
+		const char *product, uint16_t bcd_device);
+SR_PRIV gboolean mso_rate_supported(const struct dev_context *devc,
+		uint64_t rate);
+SR_PRIV GVariant *mso_samplerates_list(const struct dev_context *devc);
 SR_PRIV int mso_configure_rate(const struct sr_dev_inst *sdi, uint64_t rate);
 SR_PRIV int mso_receive_data(int fd, int revents, void *cb_data);
 SR_PRIV int mso_configure_trigger(const struct sr_dev_inst *sdi);
@@ -285,11 +308,5 @@ enum {
 /* bits - REG_CTL2 */
 #define BITS_CTL2_BANK(x)	(x & 0x3)
 #define BIT_CTL2_SLOWMODE	(1 << 5)
-
-struct rate_map {
-	uint64_t rate;
-	uint16_t val;
-	uint8_t slowmode;
-};
 
 #endif

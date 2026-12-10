@@ -316,7 +316,7 @@ SR_PRIV void mso_apply_default_calibration(struct dev_context *devc)
 	devc->unit_serial = 0;
 	devc->have_calibration = FALSE;
 
-	sr_dbg("Using default MSO-19.2 calibration: vbit=%.7f V/LSB, "
+	sr_dbg("Using default MSO-19 calibration: vbit=%.7f V/LSB, "
 	       "dac_offset=%u, offset_vbit=%.7f V/LSB.",
 	       devc->vbit, devc->dac_offset, devc->offset_vbit);
 }
@@ -327,6 +327,9 @@ SR_PRIV int mso_parse_serial(const char *serial_num, const char *product,
 	unsigned int u1, u2, u3, u4, u5, u6;
 	unsigned int u1_200, u2_200, u3_200;
 	size_t len;
+
+	/* Hardware variant detection is done in mso_select_hw_variant(). */
+	(void)product;
 
 	if (!serial_num)
 		return SR_ERR;
@@ -356,11 +359,6 @@ SR_PRIV int mso_parse_serial(const char *serial_num, const char *product,
 	    mso_parse_digits(serial_num + 12, 1, &u5) != SR_OK ||
 	    mso_parse_digits(serial_num + 13, 6, &u6) != SR_OK)
 		return SR_ERR;
-
-	if (product && (strstr(product, "REV_03") || strstr(product, "19.3"))) {
-		sr_warn("Detected MSO-19.3 (blue label) product '%s'; "
-			"driver targets MSO-19.2 (gray label).", product);
-	}
 
 	if (u1 == 0)
 		u1 = MSO_DEFAULT_VBIT_RAW;
@@ -396,7 +394,7 @@ SR_PRIV int mso_parse_serial(const char *serial_num, const char *product,
 
 	devc->have_calibration = TRUE;
 
-	sr_dbg("Parsed MSO-19.2 calibration from iSerial '%s': model=%u, "
+	sr_dbg("Parsed MSO-19 calibration from iSerial '%s': model=%u, "
 	       "rev=%u, S/N=%06u, vbit=%.7f V/LSB, dac_offset=%u, "
 	       "offset_vbit=%.7f V/LSB (200MSa/s: vbit=%.7f, dac_offset=%u, "
 	       "offset_vbit=%.7f).",
@@ -496,12 +494,9 @@ SR_PRIV void stop_acquisition(const struct sr_dev_inst *sdi)
  *
  * These values were taken from USB captures of the vendor software and
  * verified on hardware (see commit "Use correct value for 5MHz sample
- * rate"). The mso19fcgi (PiMSO19) reference code uses a different table
- * that assumes a 200 MHz base clock (e.g. 1 MSa/s = 0x03c6), possibly for a
- * later hardware revision; its source comments still list the divisors of
- * this table.
+ * rate"). They apply to the original MSO-19 and the MSO-19.2 (gray label).
  */
-static const struct rate_map rate_map[] = {
+static const struct rate_map rate_map_100mhz[] = {
 	{ SR_MHZ(200), 0x0205, 0 },
 	{ SR_MHZ(100), 0x0105, 0 },
 	{ SR_MHZ(50),  0x0005, 0 },
@@ -524,34 +519,161 @@ static const struct rate_map rate_map[] = {
 	{ SR_HZ(100),  0x9f0f, BIT_CTL2_SLOWMODE },
 };
 
-static const struct rate_map *mso_find_rate(uint64_t rate)
-{
-	unsigned int i;
+/*
+ * Clock divider settings for the MSO-19.3 (blue label), taken verbatim from
+ * CalcRateMSBLSB() in Link Instruments' mso19fcgi (PiMSO19) reference code.
+ * Divisors follow ((CLKRATE1 >> 2) << 8 | CLKRATE2) + 2 off a 200 MHz base
+ * clock (and a 2 MHz base clock when BIT_CTL2_SLOWMODE is set), even though
+ * the trailing source comments in mso19fcgi still show the older 100 MHz
+ * divisors. The 200 MSa/s setting (0x0205) is identical in both tables, and
+ * 100 Hz is not available (commented out in mso19fcgi).
+ *
+ * NOTE: Which hardware revision mso19fcgi targets is not explicitly stated in
+ * its source, so selecting this table for MSO-19.3 (blue label) is based on
+ * revision chronology and has not yet been verified on MSO-19.3 hardware.
+ */
+static const struct rate_map rate_map_200mhz[] = {
+	{ SR_MHZ(200), 0x0205, 0 },
+	{ SR_MHZ(100), 0x0103, 0 },
+	{ SR_MHZ(50),  0x0302, 0 },
+	{ SR_MHZ(20),  0x0308, 0 },
+	{ SR_MHZ(10),  0x0312, 0 },
+	{ SR_MHZ(5),   0x0326, 0 },
+	{ SR_MHZ(2),   0x0362, 0 },
+	{ SR_MHZ(1),   0x03c6, 0 },
+	{ SR_KHZ(500), 0x078e, 0 },
+	{ SR_KHZ(200), 0x0fe6, 0 },
+	{ SR_KHZ(100), 0x1fce, 0 },
+	{ SR_KHZ(50),  0x3f9e, 0 },
+	{ SR_KHZ(20),  0x9f0e, 0 },
+	{ SR_KHZ(10),  0x03c6, BIT_CTL2_SLOWMODE },
+	{ SR_KHZ(5),   0x078e, BIT_CTL2_SLOWMODE },
+	{ SR_KHZ(2),   0x0fe6, BIT_CTL2_SLOWMODE },
+	{ SR_KHZ(1),   0x1fce, BIT_CTL2_SLOWMODE },
+	{ SR_HZ(500),  0x3f9e, BIT_CTL2_SLOWMODE },
+	{ SR_HZ(200),  0x9f0e, BIT_CTL2_SLOWMODE },
+};
 
-	for (i = 0; i < ARRAY_SIZE(rate_map); i++) {
-		if (rate_map[i].rate == rate)
-			return &rate_map[i];
+#define MSO_MAX_RATES	MAX(ARRAY_SIZE(rate_map_100mhz), \
+				ARRAY_SIZE(rate_map_200mhz))
+
+#define MSO_BCD_MSO19_2		0x0320
+#define MSO_BCD_MSO19_3		0x0330
+
+/*
+ * Select the hardware generation and its clock divider table.
+ *
+ * Detection order:
+ *  1. iProduct containing "REV_03" or "19.3" -> MSO-19.3 (from a comment
+ *     preserved from the vendor application in the original driver).
+ *  2. USB bcdDevice (CP2103 device release number):
+ *       < 3.20 -> MSO-19, 3.2x -> MSO-19.2, >= 3.30 -> MSO-19.3.
+ *     3.10 was observed on the sigrok wiki unit and 3.20 on a tested
+ *     MSO-19.2. The 3.30 boundary for MSO-19.3 is an assumption.
+ *  3. Unknown (no USB descriptor available) -> MSO-19.2.
+ *
+ * Returns the model name for the device instance.
+ */
+SR_PRIV const char *mso_select_hw_variant(struct dev_context *devc,
+		const char *product, uint16_t bcd_device)
+{
+	const char *reason;
+
+	devc->bcd_device = bcd_device;
+
+	if (product && (strstr(product, "REV_03") || strstr(product, "19.3"))) {
+		devc->hw_variant = MSO_HW_MSO19_3;
+		reason = "iProduct";
+	} else if (product &&
+		   (strstr(product, "REV_02") || strstr(product, "19.2"))) {
+		devc->hw_variant = MSO_HW_MSO19_2;
+		reason = "iProduct";
+	} else if (bcd_device >= MSO_BCD_MSO19_3) {
+		devc->hw_variant = MSO_HW_MSO19_3;
+		reason = "bcdDevice";
+	} else if (bcd_device >= MSO_BCD_MSO19_2) {
+		devc->hw_variant = MSO_HW_MSO19_2;
+		reason = "bcdDevice";
+	} else if (bcd_device != 0) {
+		devc->hw_variant = MSO_HW_MSO19;
+		reason = "bcdDevice";
+	} else {
+		devc->hw_variant = MSO_HW_MSO19_2;
+		reason = "default (bcdDevice unavailable)";
+	}
+
+	if (devc->hw_variant == MSO_HW_MSO19_3) {
+		devc->rate_table = rate_map_200mhz;
+		devc->rate_table_len = ARRAY_SIZE(rate_map_200mhz);
+		sr_warn("Detected MSO-19.3 (%s); using the 200 MHz base clock "
+			"divider table, which is untested on MSO-19.3 "
+			"hardware.", reason);
+	} else {
+		devc->rate_table = rate_map_100mhz;
+		devc->rate_table_len = ARRAY_SIZE(rate_map_100mhz);
+	}
+
+	sr_dbg("Hardware variant %d selected by %s (bcdDevice=%x.%02x, "
+	       "iProduct='%s').", devc->hw_variant, reason,
+	       bcd_device >> 8, bcd_device & 0xff, product ? product : "");
+
+	switch (devc->hw_variant) {
+	case MSO_HW_MSO19:
+		return "MSO-19";
+	case MSO_HW_MSO19_3:
+		return "MSO-19.3";
+	case MSO_HW_MSO19_2:
+	default:
+		return "MSO-19.2";
+	}
+}
+
+static void mso_get_rate_table(const struct dev_context *devc,
+		const struct rate_map **table, size_t *len)
+{
+	if (devc && devc->rate_table) {
+		*table = devc->rate_table;
+		*len = devc->rate_table_len;
+	} else {
+		*table = rate_map_100mhz;
+		*len = ARRAY_SIZE(rate_map_100mhz);
+	}
+}
+
+static const struct rate_map *mso_find_rate(const struct dev_context *devc,
+		uint64_t rate)
+{
+	const struct rate_map *table;
+	size_t i, len;
+
+	mso_get_rate_table(devc, &table, &len);
+	for (i = 0; i < len; i++) {
+		if (table[i].rate == rate)
+			return &table[i];
 	}
 
 	return NULL;
 }
 
-SR_PRIV gboolean mso_rate_supported(uint64_t rate)
+SR_PRIV gboolean mso_rate_supported(const struct dev_context *devc,
+		uint64_t rate)
 {
-	return mso_find_rate(rate) != NULL;
+	return mso_find_rate(devc, rate) != NULL;
 }
 
-SR_PRIV GVariant *mso_samplerates_list(void)
+SR_PRIV GVariant *mso_samplerates_list(const struct dev_context *devc)
 {
-	uint64_t rates[ARRAY_SIZE(rate_map)];
-	unsigned int i, n;
+	const struct rate_map *table;
+	uint64_t rates[MSO_MAX_RATES];
+	size_t i, len;
+
+	mso_get_rate_table(devc, &table, &len);
 
 	/* Present the rates in ascending order. */
-	n = ARRAY_SIZE(rate_map);
-	for (i = 0; i < n; i++)
-		rates[i] = rate_map[n - 1 - i].rate;
+	for (i = 0; i < len; i++)
+		rates[i] = table[len - 1 - i].rate;
 
-	return std_gvar_samplerates(rates, n);
+	return std_gvar_samplerates(rates, len);
 }
 
 SR_PRIV int mso_configure_rate(const struct sr_dev_inst *sdi, uint64_t rate)
@@ -563,7 +685,7 @@ SR_PRIV int mso_configure_rate(const struct sr_dev_inst *sdi, uint64_t rate)
 
 	devc = sdi->priv;
 
-	entry = mso_find_rate(rate);
+	entry = mso_find_rate(devc, rate);
 	if (!entry) {
 		sr_err("Unsupported samplerate %" PRIu64 " Hz.", rate);
 		return SR_ERR_ARG;
