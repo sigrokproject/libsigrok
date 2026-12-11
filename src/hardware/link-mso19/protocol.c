@@ -148,7 +148,7 @@ static int mso_cp210x_init(libusb_device_handle *hdl)
 
 static int mso_usb_rx_fill(struct dev_context *devc, unsigned int timeout_ms)
 {
-	size_t avail, req_len;
+	size_t avail, req_len, rem;
 	int ret, transferred;
 
 	if (devc->usb_rx_head == devc->usb_rx_tail) {
@@ -156,7 +156,7 @@ static int mso_usb_rx_fill(struct dev_context *devc, unsigned int timeout_ms)
 		devc->usb_rx_tail = 0;
 	} else if (devc->usb_rx_head > 0 &&
 		   sizeof(devc->usb_rx_buf) - devc->usb_rx_tail < CP210X_MAX_PKT) {
-		size_t rem = devc->usb_rx_tail - devc->usb_rx_head;
+		rem = devc->usb_rx_tail - devc->usb_rx_head;
 		memmove(devc->usb_rx_buf, devc->usb_rx_buf + devc->usb_rx_head,
 			rem);
 		devc->usb_rx_head = 0;
@@ -193,6 +193,9 @@ static gboolean mso_is_usb(const struct dev_context *devc)
 SR_PRIV int mso_transport_open(struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc;
+#ifdef HAVE_LIBUSB_1_0
+	int ret, cfg;
+#endif
 
 	devc = sdi->priv;
 	if (devc->serial)
@@ -200,8 +203,6 @@ SR_PRIV int mso_transport_open(struct sr_dev_inst *sdi)
 
 #ifdef HAVE_LIBUSB_1_0
 	if (devc->usb) {
-		int ret, cfg;
-
 		if (!devc->sr_ctx || !devc->sr_ctx->libusb_ctx)
 			return SR_ERR_ARG;
 
@@ -294,6 +295,10 @@ SR_PRIV int mso_transport_close(struct sr_dev_inst *sdi)
 
 SR_PRIV void mso_transport_flush(struct dev_context *devc)
 {
+#ifdef HAVE_LIBUSB_1_0
+	int n;
+#endif
+
 	if (!devc)
 		return;
 
@@ -304,8 +309,6 @@ SR_PRIV void mso_transport_flush(struct dev_context *devc)
 
 #ifdef HAVE_LIBUSB_1_0
 	if (devc->usb && devc->usb->devhdl) {
-		int n;
-
 		devc->usb_rx_head = 0;
 		devc->usb_rx_tail = 0;
 		(void)mso_cp210x_ctrl(devc->usb->devhdl, CP210X_REQ_PURGE,
@@ -360,18 +363,20 @@ SR_PRIV void mso_transport_source_remove(const struct sr_dev_inst *sdi)
 static int mso_transport_write(struct dev_context *devc, const uint8_t *buf,
 			       size_t len, unsigned int timeout_ms)
 {
+	unsigned int tmo;
+#ifdef HAVE_LIBUSB_1_0
+	size_t written;
+	int ret, transferred;
+#endif
+
 	if (devc->serial) {
-		unsigned int tmo = MAX(timeout_ms,
-				(unsigned int)serial_timeout(devc->serial,
-					(int)len));
+		tmo = MAX(timeout_ms,
+			(unsigned int)serial_timeout(devc->serial, (int)len));
 		return serial_write_blocking(devc->serial, buf, len, tmo);
 	}
 
 #ifdef HAVE_LIBUSB_1_0
 	if (devc->usb && devc->usb->devhdl) {
-		size_t written;
-		int ret, transferred;
-
 		written = 0;
 		while (written < len) {
 			transferred = 0;
@@ -400,15 +405,17 @@ static int mso_transport_write(struct dev_context *devc, const uint8_t *buf,
 static int mso_transport_read_blocking(struct dev_context *devc, uint8_t *buf,
 				       size_t len, unsigned int timeout_ms)
 {
+#ifdef HAVE_LIBUSB_1_0
+	int64_t deadline_us, rem_us;
+	size_t got, chunk;
+	int ret;
+#endif
+
 	if (devc->serial)
 		return serial_read_blocking(devc->serial, buf, len, timeout_ms);
 
 #ifdef HAVE_LIBUSB_1_0
 	if (devc->usb && devc->usb->devhdl) {
-		int64_t deadline_us, rem_us;
-		size_t got, chunk;
-		int ret;
-
 		got = 0;
 		deadline_us = g_get_monotonic_time() +
 			(int64_t)timeout_ms * 1000;
@@ -441,14 +448,16 @@ static int mso_transport_read_blocking(struct dev_context *devc, uint8_t *buf,
 static int mso_transport_read_nonblocking(struct dev_context *devc,
 					  uint8_t *buf, size_t len)
 {
+#ifdef HAVE_LIBUSB_1_0
+	size_t avail, chunk;
+	int ret;
+#endif
+
 	if (devc->serial)
 		return serial_read_nonblocking(devc->serial, buf, len);
 
 #ifdef HAVE_LIBUSB_1_0
 	if (devc->usb && devc->usb->devhdl) {
-		size_t avail, chunk;
-		int ret;
-
 		avail = devc->usb_rx_tail - devc->usb_rx_head;
 		if (avail == 0) {
 			ret = mso_usb_rx_fill(devc, (len > 1) ? 10 : 2);
@@ -557,7 +566,7 @@ static uint8_t mso_calc_trigger_width(const struct dev_context *devc)
 
 static uint16_t mso_calc_hw_trigger_pos(const struct dev_context *devc)
 {
-	uint16_t mag, sign, offset;
+	uint16_t mag, sign, offset, max_mag;
 
 	mag = devc->ctltrig_pos & TRIG_POS_VALUE_MASK;
 	sign = devc->ctltrig_pos & TRIG_POS_IS_NEGATIVE;
@@ -573,8 +582,13 @@ static uint16_t mso_calc_hw_trigger_pos(const struct dev_context *devc)
 	else
 		offset = 3;
 
-	if (mag + offset > TRIG_POS_VALUE_MASK)
-		mag = TRIG_POS_VALUE_MASK;
+	/*
+	 * Positive pre-trigger positions index into the 1,024-sample buffer
+	 * (0..1023); negative holdoff uses the full 15-bit counter range.
+	 */
+	max_mag = sign ? TRIG_POS_VALUE_MASK : (MSO_NUM_SAMPLES - 1);
+	if (mag + offset > max_mag)
+		mag = max_mag;
 	else
 		mag += offset;
 
@@ -585,7 +599,9 @@ SR_PRIV int mso_configure_trigger(const struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc;
 	uint16_t threshold_value, hw_trig_pos;
+	uint16_t ops[18];
 	uint8_t reg_trig, trig_width;
+	size_t n;
 
 	devc = sdi->priv;
 	threshold_value = mso_calc_trigger_threshold(devc);
@@ -594,30 +610,29 @@ SR_PRIV int mso_configure_trigger(const struct sr_dev_inst *sdi)
 	trig_width = mso_calc_trigger_width(devc);
 	hw_trig_pos = mso_calc_hw_trigger_pos(devc);
 
-	uint16_t ops[] = {
-		mso_trans(REG_TRIG_THRESH, threshold_value & 0xff),
-		mso_trans(REG_TRIG, reg_trig),
-		mso_trans(REG_TRIG_LA_VAL, devc->la_trigger),
-		mso_trans(REG_TRIG_LA_MASK, devc->la_trigger_mask),
-		mso_trans(REG_TRIG_POS_LSB, hw_trig_pos & 0xff),
-		mso_trans(REG_TRIG_POS_MSB, (hw_trig_pos >> 8) & 0xff),
-		mso_trans(REG_TRIG_WIDTH, trig_width),
+	n = 0;
+	ops[n++] = mso_trans(REG_TRIG_THRESH, threshold_value & 0xff);
+	ops[n++] = mso_trans(REG_TRIG, reg_trig);
+	ops[n++] = mso_trans(REG_TRIG_LA_VAL, devc->la_trigger);
+	ops[n++] = mso_trans(REG_TRIG_LA_MASK, devc->la_trigger_mask);
+	ops[n++] = mso_trans(REG_TRIG_POS_LSB, hw_trig_pos & 0xff);
+	ops[n++] = mso_trans(REG_TRIG_POS_MSB, (hw_trig_pos >> 8) & 0xff);
+	ops[n++] = mso_trans(REG_TRIG_WIDTH, trig_width);
 
-		/* Select the SPI/I2C trigger config bank. */
-		mso_bank_select(devc, 2),
-		/* Configure the SPI/I2C protocol trigger. */
-		mso_trans(REG_PT_WORD(0), devc->protocol_trigger.word[0]),
-		mso_trans(REG_PT_WORD(1), devc->protocol_trigger.word[1]),
-		mso_trans(REG_PT_WORD(2), devc->protocol_trigger.word[2]),
-		mso_trans(REG_PT_WORD(3), devc->protocol_trigger.word[3]),
-		mso_trans(REG_PT_MASK(0), devc->protocol_trigger.mask[0]),
-		mso_trans(REG_PT_MASK(1), devc->protocol_trigger.mask[1]),
-		mso_trans(REG_PT_MASK(2), devc->protocol_trigger.mask[2]),
-		mso_trans(REG_PT_MASK(3), devc->protocol_trigger.mask[3]),
-		mso_trans(REG_PT_SPIMODE, devc->protocol_trigger.spimode),
-		/* Return to bank 0. */
-		mso_bank_select(devc, 0),
-	};
+	/* Select the SPI/I2C trigger config bank. */
+	ops[n++] = mso_bank_select(devc, 2);
+	/* Configure the SPI/I2C protocol trigger. */
+	ops[n++] = mso_trans(REG_PT_WORD(0), devc->protocol_trigger.word[0]);
+	ops[n++] = mso_trans(REG_PT_WORD(1), devc->protocol_trigger.word[1]);
+	ops[n++] = mso_trans(REG_PT_WORD(2), devc->protocol_trigger.word[2]);
+	ops[n++] = mso_trans(REG_PT_WORD(3), devc->protocol_trigger.word[3]);
+	ops[n++] = mso_trans(REG_PT_MASK(0), devc->protocol_trigger.mask[0]);
+	ops[n++] = mso_trans(REG_PT_MASK(1), devc->protocol_trigger.mask[1]);
+	ops[n++] = mso_trans(REG_PT_MASK(2), devc->protocol_trigger.mask[2]);
+	ops[n++] = mso_trans(REG_PT_MASK(3), devc->protocol_trigger.mask[3]);
+	ops[n++] = mso_trans(REG_PT_SPIMODE, devc->protocol_trigger.spimode);
+	/* Return to bank 0. */
+	ops[n++] = mso_bank_select(devc, 0);
 
 	sr_dbg("Configuring trigger: thresh=0x%03x, reg_trig=0x%02x, "
 	       "la_val=0x%02x, la_mask=0x%02x, pos=0x%04x (hw=0x%04x), "
@@ -625,20 +640,25 @@ SR_PRIV int mso_configure_trigger(const struct sr_dev_inst *sdi)
 	       threshold_value, reg_trig, devc->la_trigger,
 	       devc->la_trigger_mask, devc->ctltrig_pos, hw_trig_pos,
 	       trig_width);
-	return mso_send_control_message(devc, ARRAY_AND_SIZE(ops));
+	return mso_send_control_message(devc, ops, n);
 }
 
 SR_PRIV int mso_configure_threshold_level(const struct sr_dev_inst *sdi)
 {
-	struct dev_context *devc = sdi->priv;
+	struct dev_context *devc;
+
+	devc = sdi->priv;
 
 	return mso_dac_out(sdi, DAC_SELECT_LA | devc->logic_threshold_value);
 }
 
 SR_PRIV int mso_read_buffer(const struct sr_dev_inst *sdi)
 {
-	struct dev_context *devc = sdi->priv;
-	uint16_t ops[] = { mso_trans(REG_BUFFER, 0) };
+	struct dev_context *devc;
+	uint16_t ops[1];
+
+	devc = sdi->priv;
+	ops[0] = mso_trans(REG_BUFFER, 0);
 
 	sr_dbg("Requesting buffer dump.");
 	return mso_send_control_message(devc, ARRAY_AND_SIZE(ops));
@@ -646,12 +666,13 @@ SR_PRIV int mso_read_buffer(const struct sr_dev_inst *sdi)
 
 SR_PRIV int mso_arm(const struct sr_dev_inst *sdi)
 {
-	struct dev_context *devc = sdi->priv;
-	uint16_t ops[] = {
-		mso_trans(REG_CTL1, devc->ctlbase1 | BIT_CTL1_RESETFSM),
-		mso_trans(REG_CTL1, devc->ctlbase1 | BIT_CTL1_ARM),
-		mso_trans(REG_CTL1, devc->ctlbase1),
-	};
+	struct dev_context *devc;
+	uint16_t ops[3];
+
+	devc = sdi->priv;
+	ops[0] = mso_trans(REG_CTL1, devc->ctlbase1 | BIT_CTL1_RESETFSM);
+	ops[1] = mso_trans(REG_CTL1, devc->ctlbase1 | BIT_CTL1_ARM);
+	ops[2] = mso_trans(REG_CTL1, devc->ctlbase1);
 
 	sr_dbg("Requesting trigger arm.");
 	return mso_send_control_message(devc, ARRAY_AND_SIZE(ops));
@@ -659,11 +680,12 @@ SR_PRIV int mso_arm(const struct sr_dev_inst *sdi)
 
 SR_PRIV int mso_force_capture(const struct sr_dev_inst *sdi)
 {
-	struct dev_context *devc = sdi->priv;
-	uint16_t ops[] = {
-		mso_trans(REG_CTL1, devc->ctlbase1 | BIT_CTL1_FORCE_TRIGGER),
-		mso_trans(REG_CTL1, devc->ctlbase1),
-	};
+	struct dev_context *devc;
+	uint16_t ops[2];
+
+	devc = sdi->priv;
+	ops[0] = mso_trans(REG_CTL1, devc->ctlbase1 | BIT_CTL1_FORCE_TRIGGER);
+	ops[1] = mso_trans(REG_CTL1, devc->ctlbase1);
 
 	sr_dbg("Requesting forced capture.");
 	return mso_send_control_message(devc, ARRAY_AND_SIZE(ops));
@@ -671,20 +693,21 @@ SR_PRIV int mso_force_capture(const struct sr_dev_inst *sdi)
 
 SR_PRIV int mso_dac_out(const struct sr_dev_inst *sdi, uint16_t val)
 {
-	struct dev_context *devc = sdi->priv;
+	struct dev_context *devc;
+	uint16_t ops[4];
 	int ret;
+
+	devc = sdi->priv;
 	/*
 	 * Clear BIT_CTL1_LOAD_DAC before asserting it to guarantee a rising
 	 * edge, and keep BIT_CTL1_LOAD_DAC asserted while the CPLD shifts the
 	 * 16-bit word out to the serial SPI DAC (clearing it in the same
 	 * packet aborts the SPI transfer).
 	 */
-	uint16_t ops[] = {
-		mso_trans(REG_DAC_MSB, (val >> 8) & 0xff),
-		mso_trans(REG_DAC_LSB, val & 0xff),
-		mso_trans(REG_CTL1, devc->ctlbase1),
-		mso_trans(REG_CTL1, devc->ctlbase1 | BIT_CTL1_LOAD_DAC),
-	};
+	ops[0] = mso_trans(REG_DAC_MSB, (val >> 8) & 0xff);
+	ops[1] = mso_trans(REG_DAC_LSB, val & 0xff);
+	ops[2] = mso_trans(REG_CTL1, devc->ctlbase1);
+	ops[3] = mso_trans(REG_CTL1, devc->ctlbase1 | BIT_CTL1_LOAD_DAC);
 
 	sr_dbg("Setting DAC word to 0x%04x.", val);
 	ret = mso_send_control_message(devc, ARRAY_AND_SIZE(ops));
@@ -836,13 +859,14 @@ SR_PRIV int mso_parse_serial(const char *serial_num, const char *product,
 
 SR_PRIV int mso_reset_adc(const struct sr_dev_inst *sdi)
 {
-	struct dev_context *devc = sdi->priv;
+	struct dev_context *devc;
+	uint16_t ops[3];
 	int ret;
-	uint16_t ops[] = {
-		mso_bank_select(devc, 0),
-		mso_trans(REG_CTL1, devc->ctlbase1 | BIT_CTL1_RESETADC),
-		mso_trans(REG_CTL1, devc->ctlbase1),
-	};
+
+	devc = sdi->priv;
+	ops[0] = mso_bank_select(devc, 0);
+	ops[1] = mso_trans(REG_CTL1, devc->ctlbase1 | BIT_CTL1_RESETADC);
+	ops[2] = mso_trans(REG_CTL1, devc->ctlbase1);
 
 	sr_dbg("Requesting ADC reset.");
 	ret = mso_send_control_message(devc, ARRAY_AND_SIZE(ops));
@@ -854,11 +878,12 @@ SR_PRIV int mso_reset_adc(const struct sr_dev_inst *sdi)
 
 SR_PRIV int mso_reset_fsm(const struct sr_dev_inst *sdi)
 {
-	struct dev_context *devc = sdi->priv;
-	uint16_t ops[] = {
-		mso_trans(REG_CTL1, devc->ctlbase1 | BIT_CTL1_RESETFSM),
-		mso_trans(REG_CTL1, devc->ctlbase1),
-	};
+	struct dev_context *devc;
+	uint16_t ops[2];
+
+	devc = sdi->priv;
+	ops[0] = mso_trans(REG_CTL1, devc->ctlbase1 | BIT_CTL1_RESETFSM);
+	ops[1] = mso_trans(REG_CTL1, devc->ctlbase1);
 
 	sr_dbg("Requesting FSM reset.");
 	return mso_send_control_message(devc, ARRAY_AND_SIZE(ops));
@@ -1149,7 +1174,9 @@ static int mso_validate_status(uint8_t val)
 
 SR_PRIV int mso_request_status(struct dev_context *devc)
 {
-	uint16_t ops[] = { mso_trans(REG_STATUS, 0) };
+	uint16_t ops[1];
+
+	ops[0] = mso_trans(REG_STATUS, 0);
 
 	sr_spew("Requesting trigger status.");
 	return mso_send_control_message(devc, ARRAY_AND_SIZE(ops));

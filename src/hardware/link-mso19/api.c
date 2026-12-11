@@ -577,6 +577,7 @@ static GSList *scan(struct sr_dev_driver *di, GSList *options)
 	struct drv_context *drvc;
 	struct sr_context *ctx;
 #ifdef HAVE_LIBUSB_1_0
+	const char *usb_spec;
 	uint16_t vid, pid;
 	uint8_t bus, addr;
 #endif
@@ -601,7 +602,7 @@ static GSList *scan(struct sr_dev_driver *di, GSList *options)
 
 	if (conn) {
 #ifdef HAVE_LIBUSB_1_0
-		const char *usb_spec = conn;
+		usb_spec = conn;
 		if (g_ascii_strncasecmp(conn, "usb/", 4) == 0)
 			usb_spec = conn + 4;
 		vid = pid = 0;
