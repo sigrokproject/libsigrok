@@ -729,6 +729,12 @@ src_libdrivers_la_SOURCES += \
 	src/hardware/testo/protocol.c \
 	src/hardware/testo/api.c
 endif
+if HW_TIEPIE_HS5
+src_libdrivers_la_SOURCES += \
+	src/hardware/tiepie-hs5/protocol.h \
+	src/hardware/tiepie-hs5/protocol.c \
+	src/hardware/tiepie-hs5/api.c
+endif
 if HW_TONDAJ_SL_814
 src_libdrivers_la_SOURCES += \
 	src/hardware/tondaj-sl-814/protocol.h \
