@@ -106,6 +106,12 @@ The following drivers/devices require a firmware upload upon connection:
 
      https://sigrok.org/wiki/Sysclk_SLA5032#Firmware
 
+ - tiepie-hs5: The TiePie Handyscope HS5 needs a firmware file for the
+   Cypress FX2 chip in the device (tiepie-hs5-fx2.fw) and an FPGA bitstream
+   file (tiepie-hs5-fpga.bin). These can be extracted from the vendor's
+   Linux library (libtiepie-hw) using a tool from our 'sigrok-util'
+   repository/project.
+
 The following drivers/devices do not need any firmware upload:
 
  - agilent-dmm
