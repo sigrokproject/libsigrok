@@ -66,6 +66,10 @@
 #define SEC_DATA_ADDR   0x75
 #define SEC_CTRL_ADDR   0x73
 #define CTR0_ADDR       0x70
+#define HDL_VERSION_ADDR 0x04
+
+/* Version of the supported bitstream (DSView: DSL_HDL_VERSION). */
+#define DSL_HDL_VERSION 0x0e
 
 /* CTR0_ADDR bits (mirrors DSView command.h). */
 #define bmFORCE_RDY     (1 << 1)

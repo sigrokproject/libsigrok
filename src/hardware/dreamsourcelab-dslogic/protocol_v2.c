@@ -274,6 +274,7 @@ static int v2_fpga_firmware_upload(const struct sr_dev_inst *sdi)
 	struct ctl_rd_cmd rd;
 	unsigned char *buf;
 	uint8_t hw_status = 0;
+	uint8_t hdl_version = 0;
 	int transferred;
 	int result, ret;
 	const char *name = NULL;
@@ -303,6 +304,14 @@ static int v2_fpga_firmware_upload(const struct sr_dev_inst *sdi)
 			hw_status);
 		if (dsl_wr_reg_v2(sdi, CTR0_ADDR, 0) != SR_OK)
 			sr_warn("CTR0_ADDR dessert-clear failed on warm path.");
+		if (dsl_rd_reg_v2(sdi, HDL_VERSION_ADDR, &hdl_version) != SR_OK)
+			return SR_ERR;
+		if (hdl_version != DSL_HDL_VERSION) {
+			sr_err("Unsupported FPGA bitstream version 0x%02x, "
+				"expected 0x%02x. Reconnect the device.",
+				hdl_version, DSL_HDL_VERSION);
+			return SR_ERR;
+		}
 		return SR_OK;
 	}
 
