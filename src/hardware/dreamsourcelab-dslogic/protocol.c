@@ -723,7 +723,9 @@ static void finish_acquisition(struct sr_dev_inst *sdi)
 
 	devc->num_transfers = 0;
 	g_free(devc->transfers);
+	devc->transfers = NULL;
 	g_free(devc->deinterleave_buffer);
+	devc->deinterleave_buffer = NULL;
 }
 
 static void free_transfer(struct libusb_transfer *transfer)
@@ -1015,7 +1017,6 @@ static int start_transfers(const struct sr_dev_inst *sdi)
 		(size / (channel_count * DSLOGIC_ATOMIC_BYTES)) * sizeof(uint16_t));
 	if (!devc->deinterleave_buffer) {
 		sr_err("Deinterleave buffer malloc failed.");
-		g_free(devc->deinterleave_buffer);
 		return SR_ERR_MALLOC;
 	}
 
@@ -1049,21 +1050,23 @@ static int start_transfers(const struct sr_dev_inst *sdi)
 
 static void LIBUSB_CALL trigger_receive(struct libusb_transfer *transfer)
 {
-	const struct sr_dev_inst *sdi;
+	struct sr_dev_inst *sdi;
 	struct dslogic_trigger_pos *tpos;
 	struct dev_context *devc;
 
 	sdi = transfer->user_data;
 	devc = sdi->priv;
-	if (transfer->status == LIBUSB_TRANSFER_CANCELLED) {
-		sr_dbg("Trigger transfer canceled.");
+	if (devc->acq_aborted || transfer->status != LIBUSB_TRANSFER_COMPLETED
+			|| transfer->actual_length != sizeof(struct dslogic_trigger_pos)) {
+		if (devc->acq_aborted || transfer->status == LIBUSB_TRANSFER_CANCELLED)
+			sr_dbg("Trigger transfer canceled.");
+		else
+			sr_err("Trigger transfer failed: status %d, %d bytes.",
+				transfer->status, transfer->actual_length);
 		/* Terminate session. */
-		std_session_send_df_end(sdi);
-		usb_source_remove(sdi->session, devc->ctx);
-		devc->num_transfers = 0;
-		g_free(devc->transfers);
-	} else if (transfer->status == LIBUSB_TRANSFER_COMPLETED
-			&& transfer->actual_length == sizeof(struct dslogic_trigger_pos)) {
+		finish_acquisition(sdi);
+		g_free(transfer->buffer);
+	} else {
 		tpos = (struct dslogic_trigger_pos *)transfer->buffer;
 		sr_info("tpos real_pos %d ram_saddr %d cnt_h %d cnt_l %d", tpos->real_pos,
 			tpos->ram_saddr, tpos->remain_cnt_h, tpos->remain_cnt_l);
@@ -1099,7 +1102,9 @@ static void LIBUSB_CALL trigger_receive(struct libusb_transfer *transfer)
 			}
 		}
 		g_free(tpos);
-		start_transfers(sdi);
+		/* If transfers are pending, the last one ends the session. */
+		if (start_transfers(sdi) != SR_OK && devc->submitted_transfers == 0)
+			finish_acquisition(sdi);
 	}
 	libusb_free_transfer(transfer);
 }
