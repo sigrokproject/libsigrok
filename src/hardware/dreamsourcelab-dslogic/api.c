@@ -378,10 +378,10 @@ static int dev_open(struct sr_dev_inst *sdi)
 			       libusb_error_name(ret));
 			break;
 		}
+		sr_usb_close(usb);
 
 		return SR_ERR;
 	}
-
 
 	if ((ret = devc->ops->fpga_firmware_upload(sdi)) != SR_OK)
 		goto fail_release;
