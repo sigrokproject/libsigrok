@@ -76,6 +76,18 @@ static const uint32_t devopts[] = {
 	SR_CONF_CAPTURE_RATIO | SR_CONF_GET | SR_CONF_SET,
 	SR_CONF_EXTERNAL_CLOCK | SR_CONF_GET | SR_CONF_SET,
 	SR_CONF_CLOCK_EDGE | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
+};
+
+static const uint32_t devopts_v2[] = {
+	SR_CONF_CONTINUOUS | SR_CONF_SET | SR_CONF_GET,
+	SR_CONF_LIMIT_SAMPLES | SR_CONF_GET | SR_CONF_SET,
+	SR_CONF_VOLTAGE_THRESHOLD | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
+	SR_CONF_CONN | SR_CONF_GET,
+	SR_CONF_SAMPLERATE | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
+	SR_CONF_TRIGGER_MATCH | SR_CONF_LIST,
+	SR_CONF_CAPTURE_RATIO | SR_CONF_GET | SR_CONF_SET,
+	SR_CONF_EXTERNAL_CLOCK | SR_CONF_GET | SR_CONF_SET,
+	SR_CONF_CLOCK_EDGE | SR_CONF_GET | SR_CONF_SET | SR_CONF_LIST,
 	SR_CONF_RLE | SR_CONF_GET | SR_CONF_SET,
 	SR_CONF_FILTER | SR_CONF_GET | SR_CONF_SET,
 };
@@ -268,8 +280,13 @@ static GSList *scan(struct sr_dev_driver *di, GSList *options)
 
 		devc->samplerates = samplerates;
 		devc->num_samplerates = ARRAY_SIZE(samplerates);
-		has_firmware = usb_match_manuf_prod(devlist[i], "DreamSourceLab", "USB-based Instrument")
-		            || usb_match_manuf_prod(devlist[i], "DreamSourceLab", "USB-based DSL Instrument v2");
+		/*
+		 * V1 devices show the V2 product string after they were used
+		 * with a recent DSView. They need our firmware in that case.
+		 */
+		has_firmware = usb_match_manuf_prod(devlist[i], "DreamSourceLab",
+			prof->protocol_version == DSL_PROTO_V2 ?
+			"USB-based DSL Instrument v2" : "USB-based Instrument");
 
 		if (has_firmware) {
 			/* Already has the firmware, so fix the new address. */
@@ -308,6 +325,7 @@ static int dev_open(struct sr_dev_inst *sdi)
 	struct dev_context *devc;
 	int ret;
 	int64_t timediff_us, timediff_ms;
+	double threshold;
 
 	devc = sdi->priv;
 	usb = sdi->conn;
@@ -387,20 +405,18 @@ static int dev_open(struct sr_dev_inst *sdi)
 		goto fail_release;
 	if ((ret = devc->ops->security_check(sdi)) != SR_OK)
 		goto fail_release;
-	/* DSView writes VTH_ADDR right after dsl_dev_open returns
-	 * (dslogic.c). Without this, the FPGA threshold DAC
-	 * is uninitialised and subsequent arm-sequence status polls may
-	 * stall. Use a sensible default (1.0V on 3.3V logic). */
-	(void)devc->ops->set_voltage_threshold(sdi, 1.0, 1.0);
-
 	if (devc->cur_samplerate == 0) {
 		/* Samplerate hasn't been set; default to the slowest one. */
 		devc->cur_samplerate = devc->samplerates[0];
 	}
 
-	if (devc->cur_threshold == 0.0) {
-		devc->cur_threshold = thresholds[1][0];
-		return devc->ops->set_voltage_threshold(sdi, devc->cur_threshold, devc->cur_threshold);
+	/* The V2 threshold is always written, the DAC may be uninitialised. */
+	if (devc->cur_threshold == 0.0 ||
+			devc->profile->protocol_version == DSL_PROTO_V2) {
+		threshold = devc->cur_threshold ? devc->cur_threshold : thresholds[1][0];
+		ret = devc->ops->set_voltage_threshold(sdi, threshold, threshold);
+		if (ret != SR_OK)
+			goto fail_release;
 	}
 
 	return SR_OK;
@@ -590,6 +606,8 @@ static int config_list(uint32_t key, GVariant **data,
 	switch (key) {
 	case SR_CONF_SCAN_OPTIONS:
 	case SR_CONF_DEVICE_OPTIONS:
+		if (devc && devc->profile->protocol_version == DSL_PROTO_V2)
+			return STD_CONFIG_LIST(key, data, sdi, cg, scanopts, drvopts, devopts_v2);
 		return STD_CONFIG_LIST(key, data, sdi, cg, scanopts, drvopts, devopts);
 	case SR_CONF_VOLTAGE_THRESHOLD:
 		if (!devc || !devc->profile)

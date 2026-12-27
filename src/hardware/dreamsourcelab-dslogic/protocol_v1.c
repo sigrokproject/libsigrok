@@ -49,8 +49,8 @@ static int v1_set_samplerate(const struct sr_dev_inst *sdi, uint64_t rate)
 
 static int v1_set_voltage_threshold(const struct sr_dev_inst *sdi, double low, double high)
 {
-	(void)low;  /* V1 uses a single threshold midpoint */
-	return dslogic_set_voltage_threshold(sdi, high);
+	/* V1 uses a single threshold midpoint */
+	return dslogic_set_voltage_threshold(sdi, (low + high) / 2.0);
 }
 
 static int v1_set_trigger(const struct sr_dev_inst *sdi)
