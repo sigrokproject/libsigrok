@@ -994,14 +994,22 @@ static int v2_set_samplerate(const struct sr_dev_inst *sdi, uint64_t rate)
 static int v2_set_voltage_threshold(const struct sr_dev_inst *sdi, double low, double high)
 {
 	/* DSLogic exposes a single threshold via VTH_ADDR; use the midpoint. */
+	struct dev_context *devc = sdi->priv;
 	double mid = (low + high) / 2.0;
 	uint8_t dac;
+	int ret;
 
 	if (mid < 0.0) mid = 0.0;
-	if (mid > 3.3) mid = 3.3;
-	dac = (uint8_t)(mid / 3.3 * (1.5 / 2.5) * 255.0);
+	if (mid > 5.0) mid = 5.0;
+	/* DSView uses 1.5 / 2.5 for older devices, but 1.0 / 2.0 for those
+	 * with CAPS_FEATURE_MAX25_VTH, which includes this one. */
+	dac = (uint8_t)(mid / 3.3 * (1.0 / 2.0) * 255.0);
 
-	return dsl_wr_reg_v2(sdi, VTH_ADDR, dac);
+	if ((ret = dsl_wr_reg_v2(sdi, VTH_ADDR, dac)) != SR_OK)
+		return ret;
+	devc->cur_threshold = mid;
+
+	return SR_OK;
 }
 
 static int v2_set_trigger(const struct sr_dev_inst *sdi)
