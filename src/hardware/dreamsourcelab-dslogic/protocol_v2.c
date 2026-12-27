@@ -778,27 +778,10 @@ static void v2_build_default_setting(const struct sr_dev_inst *sdi,
 	s->cnt_l = count_units & 0xffff;
 	s->cnt_h = (count_units >> 16) & 0xffff;
 
-	/*
-	 * Trigger position. capture_ratio is a percentage of limit_samples
-	 * that should sit BEFORE the trigger fires (pre-trigger memory).
-	 * The FPGA buffer is divided in 64-sample atomic blocks; align to
-	 * that. Clamp to 10% in streaming mode (DSView dsl.c:1101-1104)
-	 * and 90% in buffered mode (DSL_MAX_TRIG_PERCENT, dsl.c:1104).
-	 */
-	{
-		uint32_t mem_depth = (uint32_t)devc->profile->mem_depth;
-		uint32_t tpos = (uint32_t)((devc->capture_ratio *
-				devc->limit_samples) / 100U);
-		uint32_t cap = devc->continuous_mode ? (mem_depth * 10U / 100U)
-						     : (mem_depth * 90U / 100U);
-		if (tpos < 64U)
-			tpos = 64U;
-		if (tpos > cap)
-			tpos = cap;
-		tpos &= ~63U;   /* align down to 64-sample boundary */
-		s->tpos_l = (uint16_t)(tpos & 0xffff);
-		s->tpos_h = (uint16_t)(tpos >> 16);
-	}
+	/* Trigger position */
+	tmp_u32 = dslogic_trigger_point(sdi);
+	s->tpos_l = tmp_u32 & 0xffff;
+	s->tpos_h = tmp_u32 >> 16;
 
 	/* dso_cnt = 0 (unused in logic mode). */
 	s->dso_cnt_l = 0;

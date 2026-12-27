@@ -335,6 +335,30 @@ SR_PRIV uint16_t enabled_channel_mask(const struct sr_dev_inst *sdi)
 	return mask;
 }
 
+/* The memory is shared by the enabled channels. */
+SR_PRIV uint64_t dslogic_channel_depth(const struct sr_dev_inst *sdi)
+{
+	const struct dev_context *devc = sdi->priv;
+
+	return (devc->profile->mem_depth / enabled_channel_count(sdi))
+		& ~DSL_SAMPLES_ALIGN;
+}
+
+/* Get the number of samples to capture before the trigger. */
+SR_PRIV uint32_t dslogic_trigger_point(const struct sr_dev_inst *sdi)
+{
+	const struct dev_context *devc = sdi->priv;
+	const uint64_t max_trigger_point = dslogic_channel_depth(sdi) *
+		(devc->continuous_mode ? 10 : DS_MAX_TRIG_PERCENT) / 100;
+	uint64_t trigger_point;
+
+	trigger_point = devc->capture_ratio * devc->limit_samples / 100;
+	trigger_point = MAX(trigger_point, DSLOGIC_ATOMIC_SAMPLES);
+	trigger_point = MIN(trigger_point, max_trigger_point);
+
+	return trigger_point & ~(DSLOGIC_ATOMIC_SAMPLES - 1);
+}
+
 /*
  * Get the comparator inputs for a channel. At 200/400 MHz each channel
  * occupies 2/4 of the 16 inputs, a condition has to be set for all of them.
@@ -360,15 +384,11 @@ static bool set_trigger(const struct sr_dev_inst *sdi, struct fpga_config *cfg)
 	struct sr_trigger *trigger;
 	struct sr_trigger_stage *stage;
 	struct sr_trigger_match *match;
-	struct dev_context *devc;
 	const GSList *l, *m;
 	const unsigned int num_enabled_channels = enabled_channel_count(sdi);
 	int num_trigger_stages = 0;
 
 	int channelbit, i = 0;
-	uint32_t trigger_point;
-
-	devc = sdi->priv;
 
 	cfg->ch_en = enabled_channel_mask(sdi);
 
@@ -384,15 +404,7 @@ static bool set_trigger(const struct sr_dev_inst *sdi, struct fpga_config *cfg)
 		cfg->trig_count[i] = 0;
 	}
 
-	trigger_point = (devc->capture_ratio * devc->limit_samples) / 100;
-	if (trigger_point < DSLOGIC_ATOMIC_SAMPLES)
-		trigger_point = DSLOGIC_ATOMIC_SAMPLES;
-	const uint32_t mem_depth = devc->profile->mem_depth;
-	const uint32_t max_trigger_point = devc->continuous_mode ? ((mem_depth * 10) / 100) :
-		((mem_depth * DS_MAX_TRIG_PERCENT) / 100);
-	if (trigger_point > max_trigger_point)
-		trigger_point = max_trigger_point;
-	cfg->trig_pos = trigger_point & ~(DSLOGIC_ATOMIC_SAMPLES - 1);
+	cfg->trig_pos = dslogic_trigger_point(sdi);
 
 	if (!(trigger = sr_session_trigger_get(sdi->session))) {
 		sr_dbg("No session trigger found");
