@@ -498,7 +498,7 @@ static int config_get(uint32_t key, GVariant **data,
 		idx = devc->clock_edge;
 		if (idx >= (int)ARRAY_SIZE(signal_edges))
 			return SR_ERR_BUG;
-		*data = g_variant_new_string(signal_edges[0]);
+		*data = g_variant_new_string(signal_edges[idx]);
 		break;
 	default:
 		return SR_ERR_NA;
