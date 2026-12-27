@@ -612,7 +612,7 @@ static int v2_encode_trigger(const struct sr_dev_inst *sdi,
 				continue;
 			if (match->channel->index >= 16)
 				continue;
-			bit = (uint16_t)(1U << match->channel->index);
+			bit = dslogic_trigger_bits(sdi, match->channel->index);
 			switch (match->match) {
 			case SR_TRIGGER_ONE:
 				s->trig_mask0[0]  = (uint16_t)(s->trig_mask0[0]  & ~bit);
@@ -709,8 +709,10 @@ static void v2_build_default_setting(const struct sr_dev_inst *sdi,
 	 *   bit 3  RLE_MODE   - run-length encoding
 	 *   bit 8  FILTER     - 1T glitch filter
 	 *   bit 12 STREAM_MODE - streaming vs buffered
-	 * The DSLogic Plus has no DSO/ANALOG/HALF/QUAR modes so those bits
-	 * stay zero. Trigger bits stay zero until trigger support lands.
+	 *   bit 5  HALF_MODE  - 200 MHz (set below)
+	 *   bit 6  QUAR_MODE  - 400 MHz (set below)
+	 * The DSLogic Plus has no DSO/ANALOG modes so those bits stay zero.
+	 * TRIG_EN is set by v2_encode_trigger().
 	 */
 	s->mode = 0;
 	if (cm->stream)
@@ -751,6 +753,14 @@ static void v2_build_default_setting(const struct sr_dev_inst *sdi,
 		cur_sr = cm->max_samplerate;
 		devc->cur_samplerate = cur_sr;
 	}
+	/*
+	 * The divider is relative to hw_max_samplerate (100 MHz). Higher
+	 * rates are selected by these bits instead.
+	 */
+	if (cur_sr == SR_MHZ(200))
+		s->mode |= (1 << DS_MODE_HALF_MODE_BIT);
+	else if (cur_sr == SR_MHZ(400))
+		s->mode |= (1 << DS_MODE_QUAR_MODE_BIT);
 	tmp_u32 = div_round_up(cm->hw_max_samplerate, cur_sr);
 	s->div_h = ((tmp_u32 >= (uint32_t)cm->pre_div) ?
 		(uint32_t)(cm->pre_div - 1U) : (tmp_u32 - 1U)) << 8;

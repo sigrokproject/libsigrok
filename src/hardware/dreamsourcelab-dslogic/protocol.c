@@ -336,6 +336,21 @@ SR_PRIV uint16_t enabled_channel_mask(const struct sr_dev_inst *sdi)
 }
 
 /*
+ * Get the comparator inputs for a channel. At 200/400 MHz each channel
+ * occupies 2/4 of the 16 inputs, a condition has to be set for all of them.
+ */
+SR_PRIV uint16_t dslogic_trigger_bits(const struct sr_dev_inst *sdi, int channel)
+{
+	const struct dev_context *devc = sdi->priv;
+
+	if (devc->cur_samplerate == DS_MAX_LOGIC_SAMPLERATE * 4)
+		return 0x1111 << channel;
+	if (devc->cur_samplerate == DS_MAX_LOGIC_SAMPLERATE * 2)
+		return 0x0101 << channel;
+	return 1 << channel;
+}
+
+/*
  * Get the session trigger and configure the FPGA structure
  * accordingly.
  * @return @c true if any triggers are enabled, @c false otherwise.
@@ -392,7 +407,7 @@ static bool set_trigger(const struct sr_dev_inst *sdi, struct fpga_config *cfg)
 			if (!match->channel->enabled)
 				/* Ignore disabled channels with a trigger. */
 				continue;
-			channelbit = 1 << (match->channel->index);
+			channelbit = dslogic_trigger_bits(sdi, match->channel->index);
 			/* Simple trigger support (event). */
 			if (match->match == SR_TRIGGER_ONE) {
 				cfg->trig_mask0[0] &= ~channelbit;
