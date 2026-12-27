@@ -684,6 +684,8 @@ static void v2_build_default_setting(const struct sr_dev_inst *sdi,
 		devc->cur_samplerate, devc->continuous_mode,
 		v2_max_enabled_plus_one(sdi));
 	cm = v2_current_channel_mode(devc);
+	devc->armed_samples = (devc->limit_samples + DSL_SAMPLES_ALIGN)
+		& ~DSL_SAMPLES_ALIGN;
 
 	memset(s, 0, sizeof(*s));
 
@@ -772,7 +774,7 @@ static void v2_build_default_setting(const struct sr_dev_inst *sdi,
 	 * Capture counter (dsl.c, LOGIC mode branch).
 	 * The FPGA's minimum unit is 16 samples (>>4).
 	 */
-	count_units = devc->limit_samples >> 4;
+	count_units = devc->armed_samples >> 4;
 	s->cnt_l = count_units & 0xffff;
 	s->cnt_h = (count_units >> 16) & 0xffff;
 

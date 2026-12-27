@@ -1105,12 +1105,15 @@ static void LIBUSB_CALL trigger_receive(struct libusb_transfer *transfer)
 			if (!devc->continuous_mode) {
 				uint64_t remain = ((uint64_t)tpos->remain_cnt_h << 32)
 					| (uint64_t)tpos->remain_cnt_l;
-				if (devc->limit_samples && remain < devc->limit_samples)
-					devc->actual_samples = devc->limit_samples - remain;
-				else
-					devc->actual_samples = devc->limit_samples;
+				uint64_t captured = devc->armed_samples;
+				if (remain < captured)
+					captured -= remain;
+				/* The last, incomplete block is invalid. */
+				if (remain && devc->profile->protocol_version == DSL_PROTO_V2)
+					captured &= ~DSL_SAMPLES_ALIGN;
+				devc->actual_samples = MIN(captured, devc->limit_samples);
 				if (devc->actual_samples != devc->limit_samples)
-					sr_info("RLE shortened capture: %" PRIu64 " of %" PRIu64 " samples",
+					sr_warn("Device memory is full, captured %" PRIu64 " of %" PRIu64 " samples.",
 						devc->actual_samples, devc->limit_samples);
 			} else {
 				devc->actual_samples = devc->limit_samples;
@@ -1144,6 +1147,7 @@ SR_PRIV int dslogic_acquisition_start(const struct sr_dev_inst *sdi)
 	devc->ctx = drvc->sr_ctx;
 	devc->sent_samples = 0;
 	devc->actual_samples = 0;
+	devc->armed_samples = devc->limit_samples;
 	devc->empty_transfer_count = 0;
 	devc->acq_aborted = FALSE;
 

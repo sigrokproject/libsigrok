@@ -64,6 +64,9 @@ extern const struct dslogic_protocol_ops dslogic_v2_ops;
 #define NUM_CHANNELS		16
 #define NUM_TRIGGER_STAGES	16
 
+/* Captures are multiples of 1024 samples (DSView: SAMPLES_ALIGN). */
+#define DSL_SAMPLES_ALIGN	UINT64_C(1023)
+
 #define DSLOGIC_REQUIRED_VERSION_MAJOR	1
 
 /* 6 delay states of up to 256 clock ticks */
@@ -157,6 +160,8 @@ struct dev_context {
 	 * Set in trigger_receive; used by the acquisition stop check.
 	 */
 	uint64_t actual_samples;
+	/* Sample count the FPGA was set up for, V2 devices round it up. */
+	uint64_t armed_samples;
 	uint64_t capture_ratio;
 
 	gboolean acq_aborted;
