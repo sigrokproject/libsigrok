@@ -45,7 +45,7 @@ static const struct dslogic_profile supported_device[] = {
 		DSL_PROTO_V1, &dslogic_v1_ops},
 	/* DreamSourceLab DSLogic Plus (hardware revision, PID 0x0034) */
 	{ 0x2a0e, 0x0034, "DreamSourceLab", "DSLogic Plus", NULL,
-		"dreamsourcelab-dslogic-plus-fx2.fw",
+		"dreamsourcelab-dslogic-plus-pgl12-2-fx2.fw",
 		0, "DreamSourceLab", "DSLogic", 256 * 1024 * 1024,
 		DSL_PROTO_V2, &dslogic_v2_ops},
 	/* DreamSourceLab DSLogic Basic */

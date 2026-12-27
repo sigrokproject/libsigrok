@@ -279,7 +279,7 @@ static int v2_fpga_firmware_upload(const struct sr_dev_inst *sdi)
 	const char *name = NULL;
 
 	if (!strcmp(devc->profile->model, "DSLogic Plus")) {
-		name = "dreamsourcelab-dslogic-plus-fpga.fw";
+		name = DSLOGIC_PLUS_PGL12_2_FPGA_FIRMWARE;
 	} else {
 		sr_err("v2: no FPGA firmware for model '%s'.", devc->profile->model);
 		return SR_ERR;

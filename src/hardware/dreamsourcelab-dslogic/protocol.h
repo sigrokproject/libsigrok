@@ -78,6 +78,7 @@ extern const struct dslogic_protocol_ops dslogic_v2_ops;
 #define DSCOPE_FPGA_FIRMWARE "dreamsourcelab-dscope-fpga.fw"
 #define DSLOGIC_PRO_FPGA_FIRMWARE "dreamsourcelab-dslogic-pro-fpga.fw"
 #define DSLOGIC_PLUS_FPGA_FIRMWARE "dreamsourcelab-dslogic-plus-fpga.fw"
+#define DSLOGIC_PLUS_PGL12_2_FPGA_FIRMWARE "dreamsourcelab-dslogic-plus-pgl12-2-fpga.fw"
 #define DSLOGIC_BASIC_FPGA_FIRMWARE "dreamsourcelab-dslogic-basic-fpga.fw"
 
 enum dslogic_operation_modes {
