@@ -28,6 +28,7 @@ SR_PRIV int command_ctl_wr_v2(libusb_device_handle *devhdl, struct ctl_wr_cmd cm
 
 	assert(devhdl);
 
+	cmd.header.offset = GUINT16_TO_LE(cmd.header.offset);
 	ret = libusb_control_transfer(devhdl,
 		LIBUSB_REQUEST_TYPE_VENDOR | LIBUSB_ENDPOINT_OUT,
 		CMD_CTL_WR, 0x0000, 0x0000,
@@ -36,8 +37,8 @@ SR_PRIV int command_ctl_wr_v2(libusb_device_handle *devhdl, struct ctl_wr_cmd cm
 		V2_USB_TIMEOUT_MS);
 	if (ret < 0) {
 		sr_err("CMD_CTL_WR failed (dest=%u offset=%u size=%u): %s",
-			cmd.header.dest, cmd.header.offset, cmd.header.size,
-			libusb_error_name(ret));
+			cmd.header.dest, GUINT16_FROM_LE(cmd.header.offset),
+			cmd.header.size, libusb_error_name(ret));
 		return SR_ERR;
 	}
 	return SR_OK;
@@ -50,6 +51,7 @@ SR_PRIV int command_ctl_rd_v2(libusb_device_handle *devhdl, struct ctl_rd_cmd cm
 	assert(devhdl);
 
 	/* Phase 1: write the header to set up the read. */
+	cmd.header.offset = GUINT16_TO_LE(cmd.header.offset);
 	ret = libusb_control_transfer(devhdl,
 		LIBUSB_REQUEST_TYPE_VENDOR | LIBUSB_ENDPOINT_OUT,
 		CMD_CTL_RD_PRE, 0x0000, 0x0000,
@@ -57,8 +59,8 @@ SR_PRIV int command_ctl_rd_v2(libusb_device_handle *devhdl, struct ctl_rd_cmd cm
 		V2_USB_TIMEOUT_MS);
 	if (ret < 0) {
 		sr_err("CMD_CTL_RD_PRE failed (dest=%u offset=%u size=%u): %s",
-			cmd.header.dest, cmd.header.offset, cmd.header.size,
-			libusb_error_name(ret));
+			cmd.header.dest, GUINT16_FROM_LE(cmd.header.offset),
+			cmd.header.size, libusb_error_name(ret));
 		return SR_ERR;
 	}
 
@@ -236,7 +238,8 @@ static int v2_security_check(const struct sr_dev_inst *sdi)
 			sr_err("Security read non-zero at step %d.", i);
 			return SR_ERR;
 		}
-		if (v2_secu_write(sdi, SECU_CHECK, encryption[i]) != SR_OK) {
+		if (v2_secu_write(sdi, SECU_CHECK,
+				GUINT16_FROM_LE(encryption[i])) != SR_OK) {
 			sr_err("Security check write failed at step %d.", i);
 			return SR_ERR;
 		}
@@ -790,6 +793,15 @@ static void v2_build_default_setting(const struct sr_dev_inst *sdi,
 	}
 }
 
+/* Convert the setting to the byte order of the device, in place. */
+static void v2_setting_to_le(struct DSL_setting *s)
+{
+	s->sync = GUINT32_TO_LE(s->sync);
+	s->end_sync = GUINT32_TO_LE(s->end_sync);
+	/* 16 bit words, except for trig_count, which is always 0. */
+	dslogic_words_to_le(&s->mode_header, s->trig_count);
+}
+
 /*
  * Arm the FPGA by sending struct DSL_setting over bulk endpoint 2.
  *
@@ -848,6 +860,7 @@ static int v2_fpga_config(const struct sr_dev_inst *sdi)
 
 	/* 4) Build the settings blob and bulk-write it (dsl.c). */
 	v2_build_default_setting(sdi, &setting);
+	v2_setting_to_le(&setting);
 	transferred = 0;
 	ret = libusb_bulk_transfer(hdl, 2 | LIBUSB_ENDPOINT_OUT,
 				   (unsigned char *)&setting,

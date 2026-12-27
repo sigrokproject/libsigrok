@@ -195,6 +195,7 @@ SR_PRIV uint16_t enabled_channel_mask(const struct sr_dev_inst *sdi);
 SR_PRIV uint16_t dslogic_trigger_bits(const struct sr_dev_inst *sdi, int channel);
 SR_PRIV uint64_t dslogic_channel_depth(const struct sr_dev_inst *sdi);
 SR_PRIV uint32_t dslogic_trigger_point(const struct sr_dev_inst *sdi);
+SR_PRIV void dslogic_words_to_le(void *start, const void *end);
 SR_PRIV int dslogic_fpga_firmware_upload(const struct sr_dev_inst *sdi);
 SR_PRIV int dslogic_set_voltage_threshold(const struct sr_dev_inst *sdi, double threshold);
 SR_PRIV int dslogic_dev_open(struct sr_dev_inst *sdi, struct sr_dev_driver *di);

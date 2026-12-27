@@ -359,6 +359,18 @@ SR_PRIV uint32_t dslogic_trigger_point(const struct sr_dev_inst *sdi)
 	return trigger_point & ~(DSLOGIC_ATOMIC_SAMPLES - 1);
 }
 
+/* Convert 16 bit words to the byte order of the device, in place. */
+SR_PRIV void dslogic_words_to_le(void *start, const void *end)
+{
+	uint8_t *p;
+	uint16_t word;
+
+	for (p = start; p < (const uint8_t *)end; p += sizeof(word)) {
+		memcpy(&word, p, sizeof(word));
+		WL16(p, word);
+	}
+}
+
 /*
  * Get the comparator inputs for a channel. At 200/400 MHz each channel
  * occupies 2/4 of the 16 inputs, a condition has to be set for all of them.
@@ -390,7 +402,7 @@ static bool set_trigger(const struct sr_dev_inst *sdi, struct fpga_config *cfg)
 
 	int channelbit, i = 0;
 
-	cfg->ch_en = enabled_channel_mask(sdi);
+	WL16(&cfg->ch_en, enabled_channel_mask(sdi));
 
 	for (i = 0; i < NUM_TRIGGER_STAGES; i++) {
 		cfg->trig_mask0[i] = 0xffff;
@@ -404,7 +416,7 @@ static bool set_trigger(const struct sr_dev_inst *sdi, struct fpga_config *cfg)
 		cfg->trig_count[i] = 0;
 	}
 
-	cfg->trig_pos = dslogic_trigger_point(sdi);
+	WL32(&cfg->trig_pos, dslogic_trigger_point(sdi));
 
 	if (!(trigger = sr_session_trigger_get(sdi->session))) {
 		sr_dbg("No session trigger found");
@@ -448,7 +460,7 @@ static bool set_trigger(const struct sr_dev_inst *sdi, struct fpga_config *cfg)
 		}
 	}
 
-	cfg->trig_glb = (num_enabled_channels << 4) | (num_trigger_stages - 1);
+	WL16(&cfg->trig_glb, (num_enabled_channels << 4) | (num_trigger_stages - 1));
 
 	return num_trigger_stages != 0;
 }
@@ -492,6 +504,7 @@ SR_PRIV int fpga_configure(const struct sr_dev_inst *sdi)
 
 	if (set_trigger(sdi, &cfg))
 		mode |= DS_MODE_TRIG_EN;
+	dslogic_words_to_le(cfg.trig_mask0, cfg.trig_count);
 
 	if (devc->mode == DS_OP_INTERNAL_TEST)
 		mode |= DS_MODE_INT_TEST;
@@ -811,8 +824,8 @@ static void deinterleave_buffer(const uint8_t *src, size_t length,
 		for (int bit = 0; bit != 64; bit++) {
 			sample = 0;
 			for (i = 0; i != channel_count; i++)
-				sample |= ((src_ptr[i] >> bit) & 1) << channels[i];
-			*dst_ptr++ = sample;
+				sample |= ((GUINT64_FROM_LE(src_ptr[i]) >> bit) & 1) << channels[i];
+			*dst_ptr++ = GUINT16_TO_LE(sample);
 		}
 	}
 }
@@ -1096,6 +1109,10 @@ static void LIBUSB_CALL trigger_receive(struct libusb_transfer *transfer)
 		g_free(transfer->buffer);
 	} else {
 		tpos = (struct dslogic_trigger_pos *)transfer->buffer;
+		tpos->real_pos = GUINT32_FROM_LE(tpos->real_pos);
+		tpos->ram_saddr = GUINT32_FROM_LE(tpos->ram_saddr);
+		tpos->remain_cnt_l = GUINT32_FROM_LE(tpos->remain_cnt_l);
+		tpos->remain_cnt_h = GUINT32_FROM_LE(tpos->remain_cnt_h);
 		sr_info("tpos real_pos %d ram_saddr %d cnt_h %d cnt_l %d", tpos->real_pos,
 			tpos->ram_saddr, tpos->remain_cnt_h, tpos->remain_cnt_l);
 		devc->trigger_pos = tpos->real_pos;
