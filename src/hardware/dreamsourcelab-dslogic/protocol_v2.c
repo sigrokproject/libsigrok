@@ -723,7 +723,9 @@ static void v2_build_default_setting(const struct sr_dev_inst *sdi,
 		s->mode |= (1 << DS_MODE_CLK_TYPE_BIT);
 	if (devc->clock_edge == DS_EDGE_FALLING)
 		s->mode |= (1 << DS_MODE_CLK_EDGE_BIT);
-	if (devc->rle_mode)
+	/* Captures that exceed the memory are only possible with RLE. */
+	if (devc->rle_mode || (!cm->stream &&
+			devc->armed_samples > dslogic_channel_depth(sdi)))
 		s->mode |= (1 << DS_MODE_RLE_MODE_BIT);
 	if (devc->filter)
 		s->mode |= (1 << DS_MODE_FILTER_BIT);
