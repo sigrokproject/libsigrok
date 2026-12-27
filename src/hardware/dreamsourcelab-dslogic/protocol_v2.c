@@ -494,11 +494,11 @@ static const struct dslogic_channel_mode *v2_current_channel_mode(const struct d
  */
 /*
  * Pick the channel mode that fits the requested samplerate and the
- * smallest channel-count >= `need_channels` (max-enabled-channel-index+1)
+ * smallest channel-count >= `need_channels` (see v2_needed_channels())
  * under continuous_mode. Smaller channel counts use less USB bandwidth,
  * letting higher sample rates fit USB 2.0 HS's ~50 MB/s ceiling.
  */
-SR_PRIV uint8_t dslogic_plus_auto_pick_mode_id(uint64_t samplerate,
+static uint8_t dslogic_plus_auto_pick_mode_id(uint64_t samplerate,
 		gboolean continuous, unsigned int need_channels)
 {
 	size_t i, n;
@@ -553,7 +553,7 @@ SR_PRIV uint8_t dslogic_plus_auto_pick_mode_id(uint64_t samplerate,
  *   16 because >>4 == /16]).
  */
 /* Forward decl: defined later, used in v2_build_default_setting. */
-static unsigned int v2_max_enabled_plus_one(const struct sr_dev_inst *sdi);
+static unsigned int v2_needed_channels(const struct sr_dev_inst *sdi);
 
 /*
  * Encode the libsigrok session trigger (if any) into the DSL_setting
@@ -682,7 +682,7 @@ static void v2_build_default_setting(const struct sr_dev_inst *sdi,
 	 */
 	devc->ch_mode_id = dslogic_plus_auto_pick_mode_id(
 		devc->cur_samplerate, devc->continuous_mode,
-		v2_max_enabled_plus_one(sdi));
+		v2_needed_channels(sdi));
 	cm = v2_current_channel_mode(devc);
 	devc->armed_samples = (devc->limit_samples + DSL_SAMPLES_ALIGN)
 		& ~DSL_SAMPLES_ALIGN;
@@ -799,7 +799,7 @@ static void v2_build_default_setting(const struct sr_dev_inst *sdi,
 	{
 		uint16_t cap_mask;
 		uint16_t user_mask = enabled_channel_mask(sdi);
-		if (cm->num_channels >= 16)
+		if (cm->stream || cm->num_channels >= 16)
 			cap_mask = 0xffff;
 		else
 			cap_mask = (uint16_t)((1U << cm->num_channels) - 1U);
@@ -963,13 +963,18 @@ static int v2_acquisition_stop(const struct sr_dev_inst *sdi)
 	return command_ctl_wr_v2(usb->devhdl, wr);
 }
 
-/* Compute "need_channels" as max_enabled_index + 1, so contiguous-low
- * channels (0..N-1) trigger a small mode while sparse selections fall
- * back to a wider mode that covers the highest index in use. */
-static unsigned int v2_max_enabled_plus_one(const struct sr_dev_inst *sdi)
+/* The faster buffered modes only support the first 8 or 4 channels, so
+ * that the highest index matters. Streaming modes only limit the number
+ * of channels, any of them can be used. */
+static unsigned int v2_needed_channels(const struct sr_dev_inst *sdi)
 {
+	const struct dev_context *devc = sdi->priv;
 	uint16_t mask = enabled_channel_mask(sdi);
 	unsigned int hi = 0, i;
+
+	if (devc->continuous_mode)
+		return enabled_channel_count(sdi);
+
 	for (i = 0; i < 16; i++) {
 		if (mask & (1U << i))
 			hi = i + 1;
@@ -984,7 +989,7 @@ static int v2_set_samplerate(const struct sr_dev_inst *sdi, uint64_t rate)
 	/* Auto-pick the channel mode that fits this rate + enabled-channel
 	 * count under the current stream/buffer choice. */
 	devc->ch_mode_id = dslogic_plus_auto_pick_mode_id(rate,
-		devc->continuous_mode, v2_max_enabled_plus_one(sdi));
+		devc->continuous_mode, v2_needed_channels(sdi));
 	return SR_OK;
 }
 

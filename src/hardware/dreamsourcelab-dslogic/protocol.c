@@ -795,22 +795,23 @@ static void resubmit_transfer(struct libusb_transfer *transfer)
 static void deinterleave_buffer(const uint8_t *src, size_t length,
 	uint16_t *dst_ptr, size_t channel_count, uint16_t channel_mask)
 {
+	uint8_t channels[NUM_CHANNELS];
 	uint16_t sample;
+	size_t i = 0;
+
+	/* Checking the mask for each sample is too slow for high channels. */
+	for (unsigned int channel = 0; channel != NUM_CHANNELS; channel++) {
+		if (channel_mask & (1 << channel))
+			channels[i++] = channel;
+	}
 
 	for (const uint64_t *src_ptr = (uint64_t*)src;
 		src_ptr < (uint64_t*)(src + length);
 		src_ptr += channel_count) {
 		for (int bit = 0; bit != 64; bit++) {
-			const uint64_t *word_ptr = src_ptr;
 			sample = 0;
-			for (unsigned int channel = 0; channel != 16;
-				channel++) {
-				const uint16_t m = channel_mask >> channel;
-				if (!m)
-					break;
-				if ((m & 1) && ((*word_ptr++ >> bit) & UINT64_C(1)))
-					sample |= 1 << channel;
-			}
+			for (i = 0; i != channel_count; i++)
+				sample |= ((src_ptr[i] >> bit) & 1) << channels[i];
 			*dst_ptr++ = sample;
 		}
 	}
