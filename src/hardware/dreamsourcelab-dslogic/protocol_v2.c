@@ -560,8 +560,8 @@ static uint8_t dslogic_plus_auto_pick_mode_id(uint64_t samplerate,
  *   trig_mask  bit i = 1 -> "don't care" or edge-trigger on channel i
  *   trig_value bit i   = expected level when mask bit is 0
  *   trig_edge  bit i = 1 -> require edge transition on channel i
- *   trig_logic   = (stage_logic << 1) + invert    [stage active]
- *                = 2 ("always true")             [unused stages]
+ *   trig_logic   = (stage_logic << 1) + invert, always 2 (AND, not
+ *                  inverted), like for simple triggers in DSView
  *
  * SR match types map per channel as:
  *   ZERO    -> mask=0,  value=0, edge=0
@@ -646,9 +646,6 @@ static int v2_encode_trigger(const struct sr_dev_inst *sdi,
 	}
 
 	if (num_stages > 0) {
-		/* Active stage uses AND-of-conditions, non-inverted. */
-		s->trig_logic0[0] = 0;
-		s->trig_logic1[0] = 0;
 		/*
 		 * Enable the FPGA's trigger comparator. Without this bit the
 		 * trig_* fields are ignored and the capture starts immediately
@@ -699,6 +696,7 @@ static void v2_build_default_setting(const struct sr_dev_inst *sdi,
 	 *   bit 12 STREAM_MODE - streaming vs buffered
 	 *   bit 5  HALF_MODE  - 200 MHz (set below)
 	 *   bit 6  QUAR_MODE  - 400 MHz (set below)
+	 *   bit 10 SLOW_ACQ   - less than 1024 bytes/ms (set below)
 	 * The DSLogic Plus has no DSO/ANALOG modes so those bits stay zero.
 	 * TRIG_EN is set by v2_encode_trigger().
 	 */
@@ -733,6 +731,8 @@ static void v2_build_default_setting(const struct sr_dev_inst *sdi,
 		s->mode |= (1 << DS_MODE_HALF_MODE_BIT);
 	else if (cur_sr == SR_MHZ(400))
 		s->mode |= (1 << DS_MODE_QUAR_MODE_BIT);
+	if (div_round_up(cur_sr * enabled_channel_count(sdi), 8000) < 1024)
+		s->mode |= (1 << DS_MODE_SLOW_ACQ_BIT);
 	tmp_u32 = div_round_up(cm->hw_max_samplerate, cur_sr);
 	s->div_h = ((tmp_u32 >= (uint32_t)cm->pre_div) ?
 		(uint32_t)(cm->pre_div - 1U) : (tmp_u32 - 1U)) << 8;
@@ -753,9 +753,9 @@ static void v2_build_default_setting(const struct sr_dev_inst *sdi,
 	s->tpos_l = tmp_u32 & 0xffff;
 	s->tpos_h = tmp_u32 >> 16;
 
-	/* dso_cnt = 0 (unused in logic mode). */
-	s->dso_cnt_l = 0;
-	s->dso_cnt_h = 0;
+	/* DSView sets this in logic mode, too. */
+	s->dso_cnt_l = devc->armed_samples & 0xffff;
+	s->dso_cnt_h = (devc->armed_samples >> 16) & 0xffff;
 
 	/* Only transfer the enabled channels, to save USB bandwidth. */
 	s->ch_en_l = enabled_channel_mask(sdi);

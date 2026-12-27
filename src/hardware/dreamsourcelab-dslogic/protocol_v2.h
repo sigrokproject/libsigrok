@@ -144,6 +144,7 @@ struct DSL_setting {
 #define DS_MODE_HALF_MODE_BIT   5
 #define DS_MODE_QUAR_MODE_BIT   6
 #define DS_MODE_FILTER_BIT      8
+#define DS_MODE_SLOW_ACQ_BIT   10
 #define DS_MODE_STRIG_MODE_BIT 11
 #define DS_MODE_STREAM_MODE_BIT 12
 
