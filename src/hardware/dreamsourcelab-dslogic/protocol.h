@@ -47,6 +47,7 @@ struct dslogic_protocol_ops {
 	int (*set_external_clock)(const struct sr_dev_inst *sdi, gboolean ext);
 	int (*set_clock_edge)(const struct sr_dev_inst *sdi, int edge);
 	int (*security_check)(const struct sr_dev_inst *sdi);
+	int (*check_config)(const struct sr_dev_inst *sdi);
 };
 
 extern const struct dslogic_protocol_ops dslogic_v1_ops;

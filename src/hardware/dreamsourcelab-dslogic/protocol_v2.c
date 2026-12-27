@@ -552,9 +552,6 @@ static uint8_t dslogic_plus_auto_pick_mode_id(uint64_t samplerate,
  *   is 16 samples (dsl.c: "hardware minimum unit 64" [sic; actually
  *   16 because >>4 == /16]).
  */
-/* Forward decl: defined later, used in v2_build_default_setting. */
-static unsigned int v2_needed_channels(const struct sr_dev_inst *sdi);
-
 /*
  * Encode the libsigrok session trigger (if any) into the DSL_setting
  * trig_* fields and return the number of trigger stages (0 = no trigger).
@@ -671,18 +668,7 @@ static void v2_build_default_setting(const struct sr_dev_inst *sdi,
 	uint32_t tmp_u32;
 	uint64_t cur_sr;
 	uint64_t count_units;
-	uint32_t ch_en_mask;
 
-	/*
-	 * Re-pick the channel mode here so it sees the FINAL enabled-channel
-	 * mask. sigrok-cli's -C and PulseView's channel checkboxes may
-	 * disable channels AFTER config_set has run for samplerate /
-	 * continuous, so the auto-pick at set-time may have used a stale
-	 * channel count.
-	 */
-	devc->ch_mode_id = dslogic_plus_auto_pick_mode_id(
-		devc->cur_samplerate, devc->continuous_mode,
-		v2_needed_channels(sdi));
 	cm = v2_current_channel_mode(devc);
 	devc->armed_samples = (devc->limit_samples + DSL_SAMPLES_ALIGN)
 		& ~DSL_SAMPLES_ALIGN;
@@ -740,24 +726,6 @@ static void v2_build_default_setting(const struct sr_dev_inst *sdi,
 	 */
 	cur_sr = devc->cur_samplerate ? devc->cur_samplerate : SR_MHZ(1);
 	/*
-	 * Clamp to the active mode's advertised max_samplerate. The FPGA
-	 * will otherwise accept a higher rate via the divider but the
-	 * USB IN endpoint can't sustain it, leading to empty-transfer
-	 * abort ("Device only sent N samples") a few seconds into
-	 * acquisition. Warn loudly so the user knows to either drop a
-	 * channel (to unlock a higher-rate stream mode) or switch off
-	 * continuous mode.
-	 */
-	if (cur_sr > cm->max_samplerate) {
-		sr_warn("Requested samplerate %" PRIu64 " Hz exceeds "
-			"%s's max of %" PRIu64 " Hz; clamping. "
-			"Drop a channel for a higher-rate mode or disable "
-			"continuous mode.",
-			cur_sr, cm->descr, cm->max_samplerate);
-		cur_sr = cm->max_samplerate;
-		devc->cur_samplerate = cur_sr;
-	}
-	/*
 	 * The divider is relative to hw_max_samplerate (100 MHz). Higher
 	 * rates are selected by these bits instead.
 	 */
@@ -789,25 +757,8 @@ static void v2_build_default_setting(const struct sr_dev_inst *sdi,
 	s->dso_cnt_l = 0;
 	s->dso_cnt_h = 0;
 
-	/*
-	 * Channel enable mask = sigrok's enabled channels AND the active
-	 * mode's capability cap. This drops bandwidth on the FPGA->host
-	 * link to only what the user asked to see, letting high samplerates
-	 * fit USB 2.0 HS's ~50 MB/s ceiling. If no channels are enabled
-	 * (degenerate), fall back to ch0.
-	 */
-	{
-		uint16_t cap_mask;
-		uint16_t user_mask = enabled_channel_mask(sdi);
-		if (cm->stream || cm->num_channels >= 16)
-			cap_mask = 0xffff;
-		else
-			cap_mask = (uint16_t)((1U << cm->num_channels) - 1U);
-		ch_en_mask = user_mask & cap_mask;
-		if (ch_en_mask == 0)
-			ch_en_mask = 1;
-	}
-	s->ch_en_l = (uint16_t)ch_en_mask;
+	/* Only transfer the enabled channels, to save USB bandwidth. */
+	s->ch_en_l = enabled_channel_mask(sdi);
 	s->ch_en_h = 0;
 
 	/* fgain = 0 (no digital fine gain in logic mode). */
@@ -986,10 +937,6 @@ static int v2_set_samplerate(const struct sr_dev_inst *sdi, uint64_t rate)
 {
 	struct dev_context *devc = sdi->priv;
 	devc->cur_samplerate = rate;
-	/* Auto-pick the channel mode that fits this rate + enabled-channel
-	 * count under the current stream/buffer choice. */
-	devc->ch_mode_id = dslogic_plus_auto_pick_mode_id(rate,
-		devc->continuous_mode, v2_needed_channels(sdi));
 	return SR_OK;
 }
 
@@ -1037,6 +984,31 @@ static int v2_set_clock_edge(const struct sr_dev_inst *sdi, int edge)
 	return SR_OK;
 }
 
+/* Reject unsupported settings before anything is sent to the device. */
+static int v2_check_config(const struct sr_dev_inst *sdi)
+{
+	struct dev_context *devc = sdi->priv;
+	const struct dslogic_channel_mode *cm;
+
+	if (devc->continuous_mode && devc->rle_mode) {
+		sr_err("RLE is not supported in continuous mode.");
+		return SR_ERR_ARG;
+	}
+
+	/* Not done in config_set(), as the enabled channels may change later. */
+	devc->ch_mode_id = dslogic_plus_auto_pick_mode_id(
+		devc->cur_samplerate, devc->continuous_mode,
+		v2_needed_channels(sdi));
+	cm = v2_current_channel_mode(devc);
+	if (devc->cur_samplerate > cm->max_samplerate) {
+		sr_err("Samplerate %" PRIu64 " Hz is not supported with these "
+			"channels (%s).", devc->cur_samplerate, cm->descr);
+		return SR_ERR_SAMPLERATE;
+	}
+
+	return SR_OK;
+}
+
 SR_PRIV const struct dslogic_protocol_ops dslogic_v2_ops = {
 	.fpga_firmware_upload  = v2_fpga_firmware_upload,
 	.fpga_config           = v2_fpga_config,
@@ -1048,4 +1020,5 @@ SR_PRIV const struct dslogic_protocol_ops dslogic_v2_ops = {
 	.set_external_clock    = v2_set_external_clock,
 	.set_clock_edge        = v2_set_clock_edge,
 	.security_check        = v2_security_check,
+	.check_config          = v2_check_config,
 };

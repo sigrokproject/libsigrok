@@ -79,6 +79,12 @@ static int v1_security_check(const struct sr_dev_inst *sdi)
 	return SR_OK;  /* V1 hardware has no security check */
 }
 
+static int v1_check_config(const struct sr_dev_inst *sdi)
+{
+	(void)sdi;
+	return SR_OK;
+}
+
 SR_PRIV const struct dslogic_protocol_ops dslogic_v1_ops = {
 	.fpga_firmware_upload = v1_fpga_firmware_upload,
 	.fpga_config = v1_fpga_config,
@@ -90,4 +96,5 @@ SR_PRIV const struct dslogic_protocol_ops dslogic_v1_ops = {
 	.set_external_clock = v1_set_external_clock,
 	.set_clock_edge = v1_set_clock_edge,
 	.security_check = v1_security_check,
+	.check_config = v1_check_config,
 };

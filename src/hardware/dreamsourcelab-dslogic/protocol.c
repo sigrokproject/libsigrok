@@ -1157,6 +1157,9 @@ SR_PRIV int dslogic_acquisition_start(const struct sr_dev_inst *sdi)
 	devc = sdi->priv;
 	usb = sdi->conn;
 
+	if ((ret = devc->ops->check_config(sdi)) != SR_OK)
+		return ret;
+
 	devc->ctx = drvc->sr_ctx;
 	devc->sent_samples = 0;
 	devc->actual_samples = 0;
