@@ -567,6 +567,7 @@ static uint8_t dslogic_plus_auto_pick_mode_id(uint64_t samplerate,
 /*
  * Encode the libsigrok session trigger (if any) into the DSL_setting
  * trig_* fields and return the number of trigger stages (0 = no trigger).
+ * The stages have to match one after another, with any time in between.
  *
  * Field semantics (mirrors DSView trigger.c bit packing):
  *   trig_mask  bit i = 1 -> "don't care" or edge-trigger on channel i
@@ -593,7 +594,6 @@ static int v2_encode_trigger(const struct sr_dev_inst *sdi,
 	struct sr_trigger_stage *stage;
 	struct sr_trigger_match *match;
 	const GSList *l, *m;
-	int num_stages = 0;
 	int i;
 
 	for (i = 0; i < NUM_TRIGGER_STAGES; i++) {
@@ -611,9 +611,8 @@ static int v2_encode_trigger(const struct sr_dev_inst *sdi,
 	if (!(trigger = sr_session_trigger_get(sdi->session)))
 		return 0;
 
-	for (l = trigger->stages; l; l = l->next) {
+	for (l = trigger->stages, i = 0; l; l = l->next, i++) {
 		stage = l->data;
-		num_stages++;
 		for (m = stage->matches; m; m = m->next) {
 			uint16_t bit;
 			match = m->data;
@@ -624,32 +623,32 @@ static int v2_encode_trigger(const struct sr_dev_inst *sdi,
 			bit = dslogic_trigger_bits(sdi, match->channel->index);
 			switch (match->match) {
 			case SR_TRIGGER_ONE:
-				s->trig_mask0[0]  = (uint16_t)(s->trig_mask0[0]  & ~bit);
-				s->trig_mask1[0]  = (uint16_t)(s->trig_mask1[0]  & ~bit);
-				s->trig_value0[0] = (uint16_t)(s->trig_value0[0] |  bit);
-				s->trig_value1[0] = (uint16_t)(s->trig_value1[0] |  bit);
+				s->trig_mask0[i]  = (uint16_t)(s->trig_mask0[i]  & ~bit);
+				s->trig_mask1[i]  = (uint16_t)(s->trig_mask1[i]  & ~bit);
+				s->trig_value0[i] = (uint16_t)(s->trig_value0[i] |  bit);
+				s->trig_value1[i] = (uint16_t)(s->trig_value1[i] |  bit);
 				break;
 			case SR_TRIGGER_ZERO:
-				s->trig_mask0[0]  = (uint16_t)(s->trig_mask0[0]  & ~bit);
-				s->trig_mask1[0]  = (uint16_t)(s->trig_mask1[0]  & ~bit);
+				s->trig_mask0[i]  = (uint16_t)(s->trig_mask0[i]  & ~bit);
+				s->trig_mask1[i]  = (uint16_t)(s->trig_mask1[i]  & ~bit);
 				break;
 			case SR_TRIGGER_FALLING:
-				s->trig_mask0[0]  = (uint16_t)(s->trig_mask0[0]  & ~bit);
-				s->trig_mask1[0]  = (uint16_t)(s->trig_mask1[0]  & ~bit);
-				s->trig_edge0[0]  = (uint16_t)(s->trig_edge0[0]  |  bit);
-				s->trig_edge1[0]  = (uint16_t)(s->trig_edge1[0]  |  bit);
+				s->trig_mask0[i]  = (uint16_t)(s->trig_mask0[i]  & ~bit);
+				s->trig_mask1[i]  = (uint16_t)(s->trig_mask1[i]  & ~bit);
+				s->trig_edge0[i]  = (uint16_t)(s->trig_edge0[i]  |  bit);
+				s->trig_edge1[i]  = (uint16_t)(s->trig_edge1[i]  |  bit);
 				break;
 			case SR_TRIGGER_RISING:
-				s->trig_mask0[0]  = (uint16_t)(s->trig_mask0[0]  & ~bit);
-				s->trig_mask1[0]  = (uint16_t)(s->trig_mask1[0]  & ~bit);
-				s->trig_value0[0] = (uint16_t)(s->trig_value0[0] |  bit);
-				s->trig_value1[0] = (uint16_t)(s->trig_value1[0] |  bit);
-				s->trig_edge0[0]  = (uint16_t)(s->trig_edge0[0]  |  bit);
-				s->trig_edge1[0]  = (uint16_t)(s->trig_edge1[0]  |  bit);
+				s->trig_mask0[i]  = (uint16_t)(s->trig_mask0[i]  & ~bit);
+				s->trig_mask1[i]  = (uint16_t)(s->trig_mask1[i]  & ~bit);
+				s->trig_value0[i] = (uint16_t)(s->trig_value0[i] |  bit);
+				s->trig_value1[i] = (uint16_t)(s->trig_value1[i] |  bit);
+				s->trig_edge0[i]  = (uint16_t)(s->trig_edge0[i]  |  bit);
+				s->trig_edge1[i]  = (uint16_t)(s->trig_edge1[i]  |  bit);
 				break;
 			case SR_TRIGGER_EDGE:
-				s->trig_edge0[0]  = (uint16_t)(s->trig_edge0[0]  |  bit);
-				s->trig_edge1[0]  = (uint16_t)(s->trig_edge1[0]  |  bit);
+				s->trig_edge0[i]  = (uint16_t)(s->trig_edge0[i]  |  bit);
+				s->trig_edge1[i]  = (uint16_t)(s->trig_edge1[i]  |  bit);
 				break;
 			default:
 				break;
@@ -657,7 +656,7 @@ static int v2_encode_trigger(const struct sr_dev_inst *sdi,
 		}
 	}
 
-	if (num_stages > 0) {
+	if (i > 0) {
 		/*
 		 * Enable the FPGA's trigger comparator. Without this bit the
 		 * trig_* fields are ignored and the capture starts immediately
@@ -666,7 +665,7 @@ static int v2_encode_trigger(const struct sr_dev_inst *sdi,
 		s->mode |= (uint16_t)(1U << DS_MODE_TRIG_EN_BIT);
 	}
 
-	return num_stages;
+	return i;
 }
 
 static void v2_build_default_setting(const struct sr_dev_inst *sdi,
@@ -777,11 +776,10 @@ static void v2_build_default_setting(const struct sr_dev_inst *sdi,
 	s->fgain = 0;
 
 	/*
-	 * Trigger encoding. Reads sr_session_trigger_get() and packs
-	 * channel-level conditions into stage 0; remaining stages are
-	 * filled with "always true" defaults. trig_glb mirrors DSView
+	 * Trigger encoding. Reads sr_session_trigger_get(); unused stages
+	 * are filled with "always true" defaults. trig_glb mirrors DSView
 	 * dsl.c:1109 - upper 5 bits are enabled-channel count, low byte
-	 * is the encoded stage count (0 = SIMPLE_TRIGGER single stage).
+	 * is the index of the last stage.
 	 */
 	{
 		int num_stages = v2_encode_trigger(sdi, s);

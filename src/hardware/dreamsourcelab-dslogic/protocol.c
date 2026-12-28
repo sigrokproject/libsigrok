@@ -398,7 +398,6 @@ static bool set_trigger(const struct sr_dev_inst *sdi, struct fpga_config *cfg)
 	struct sr_trigger_match *match;
 	const GSList *l, *m;
 	const unsigned int num_enabled_channels = enabled_channel_count(sdi);
-	int num_trigger_stages = 0;
 
 	int channelbit, i = 0;
 
@@ -423,9 +422,8 @@ static bool set_trigger(const struct sr_dev_inst *sdi, struct fpga_config *cfg)
 		return false;
 	}
 
-	for (l = trigger->stages; l; l = l->next) {
+	for (l = trigger->stages, i = 0; l; l = l->next, i++) {
 		stage = l->data;
-		num_trigger_stages++;
 		for (m = stage->matches; m; m = m->next) {
 			match = m->data;
 			if (!match->channel->enabled)
@@ -434,35 +432,35 @@ static bool set_trigger(const struct sr_dev_inst *sdi, struct fpga_config *cfg)
 			channelbit = dslogic_trigger_bits(sdi, match->channel->index);
 			/* Simple trigger support (event). */
 			if (match->match == SR_TRIGGER_ONE) {
-				cfg->trig_mask0[0] &= ~channelbit;
-				cfg->trig_mask1[0] &= ~channelbit;
-				cfg->trig_value0[0] |= channelbit;
-				cfg->trig_value1[0] |= channelbit;
+				cfg->trig_mask0[i] &= ~channelbit;
+				cfg->trig_mask1[i] &= ~channelbit;
+				cfg->trig_value0[i] |= channelbit;
+				cfg->trig_value1[i] |= channelbit;
 			} else if (match->match == SR_TRIGGER_ZERO) {
-				cfg->trig_mask0[0] &= ~channelbit;
-				cfg->trig_mask1[0] &= ~channelbit;
+				cfg->trig_mask0[i] &= ~channelbit;
+				cfg->trig_mask1[i] &= ~channelbit;
 			} else if (match->match == SR_TRIGGER_FALLING) {
-				cfg->trig_mask0[0] &= ~channelbit;
-				cfg->trig_mask1[0] &= ~channelbit;
-				cfg->trig_edge0[0] |= channelbit;
-				cfg->trig_edge1[0] |= channelbit;
+				cfg->trig_mask0[i] &= ~channelbit;
+				cfg->trig_mask1[i] &= ~channelbit;
+				cfg->trig_edge0[i] |= channelbit;
+				cfg->trig_edge1[i] |= channelbit;
 			} else if (match->match == SR_TRIGGER_RISING) {
-				cfg->trig_mask0[0] &= ~channelbit;
-				cfg->trig_mask1[0] &= ~channelbit;
-				cfg->trig_value0[0] |= channelbit;
-				cfg->trig_value1[0] |= channelbit;
-				cfg->trig_edge0[0] |= channelbit;
-				cfg->trig_edge1[0] |= channelbit;
+				cfg->trig_mask0[i] &= ~channelbit;
+				cfg->trig_mask1[i] &= ~channelbit;
+				cfg->trig_value0[i] |= channelbit;
+				cfg->trig_value1[i] |= channelbit;
+				cfg->trig_edge0[i] |= channelbit;
+				cfg->trig_edge1[i] |= channelbit;
 			} else if (match->match == SR_TRIGGER_EDGE) {
-				cfg->trig_edge0[0] |= channelbit;
-				cfg->trig_edge1[0] |= channelbit;
+				cfg->trig_edge0[i] |= channelbit;
+				cfg->trig_edge1[i] |= channelbit;
 			}
 		}
 	}
 
-	WL16(&cfg->trig_glb, (num_enabled_channels << 4) | (num_trigger_stages - 1));
+	WL16(&cfg->trig_glb, (num_enabled_channels << 4) | (i - 1));
 
-	return num_trigger_stages != 0;
+	return i != 0;
 }
 
 SR_PRIV int fpga_configure(const struct sr_dev_inst *sdi)
@@ -1157,6 +1155,27 @@ static void LIBUSB_CALL trigger_receive(struct libusb_transfer *transfer)
 	libusb_free_transfer(transfer);
 }
 
+static int check_trigger(const struct sr_dev_inst *sdi)
+{
+	const struct dev_context *devc = sdi->priv;
+	const struct sr_trigger *trigger = sr_session_trigger_get(sdi->session);
+	const unsigned int num_stages =
+		trigger ? g_slist_length(trigger->stages) : 0;
+
+	if (num_stages > NUM_TRIGGER_STAGES) {
+		sr_err("Only %d trigger stages are supported.",
+			NUM_TRIGGER_STAGES);
+		return SR_ERR_ARG;
+	}
+	/* DSView doesn't allow this either. */
+	if (devc->continuous_mode && num_stages > 1) {
+		sr_err("Only one trigger stage is supported in continuous mode.");
+		return SR_ERR_ARG;
+	}
+
+	return SR_OK;
+}
+
 SR_PRIV int dslogic_acquisition_start(const struct sr_dev_inst *sdi)
 {
 	const unsigned int timeout = get_timeout(sdi);
@@ -1174,6 +1193,8 @@ SR_PRIV int dslogic_acquisition_start(const struct sr_dev_inst *sdi)
 	devc = sdi->priv;
 	usb = sdi->conn;
 
+	if ((ret = check_trigger(sdi)) != SR_OK)
+		return ret;
 	if ((ret = devc->ops->check_config(sdi)) != SR_OK)
 		return ret;
 
