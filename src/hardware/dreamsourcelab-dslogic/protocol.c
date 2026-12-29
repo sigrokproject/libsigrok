@@ -24,6 +24,7 @@
 #include <glib.h>
 #include <glib/gstdio.h>
 #include "protocol.h"
+#include "protocol_v2.h"
 
 #define DS_CMD_GET_FW_VERSION		0xb0
 #define DS_CMD_GET_REVID_VERSION	0xb1
@@ -178,7 +179,7 @@ static int command_get_revid_version(struct sr_dev_inst *sdi, uint8_t *revid)
 	return SR_OK;
 }
 
-static int command_start_acquisition(const struct sr_dev_inst *sdi)
+SR_PRIV int command_start_acquisition(const struct sr_dev_inst *sdi)
 {
 	struct sr_usb_dev_inst *usb;
 	struct dslogic_mode mode;
@@ -199,7 +200,7 @@ static int command_start_acquisition(const struct sr_dev_inst *sdi)
 	return SR_OK;
 }
 
-static int command_stop_acquisition(const struct sr_dev_inst *sdi)
+SR_PRIV int command_stop_acquisition(const struct sr_dev_inst *sdi)
 {
 	struct sr_usb_dev_inst *usb;
 	struct dslogic_mode mode;
@@ -312,7 +313,7 @@ SR_PRIV int dslogic_fpga_firmware_upload(const struct sr_dev_inst *sdi)
 	return result;
 }
 
-static unsigned int enabled_channel_count(const struct sr_dev_inst *sdi)
+SR_PRIV unsigned int enabled_channel_count(const struct sr_dev_inst *sdi)
 {
 	unsigned int count = 0;
 	for (const GSList *l = sdi->channels; l; l = l->next) {
@@ -323,7 +324,7 @@ static unsigned int enabled_channel_count(const struct sr_dev_inst *sdi)
 	return count;
 }
 
-static uint16_t enabled_channel_mask(const struct sr_dev_inst *sdi)
+SR_PRIV uint16_t enabled_channel_mask(const struct sr_dev_inst *sdi)
 {
 	unsigned int mask = 0;
 	for (const GSList *l = sdi->channels; l; l = l->next) {
@@ -332,6 +333,57 @@ static uint16_t enabled_channel_mask(const struct sr_dev_inst *sdi)
 			mask |= 1 << probe->index;
 	}
 	return mask;
+}
+
+/* The memory is shared by the enabled channels. */
+SR_PRIV uint64_t dslogic_channel_depth(const struct sr_dev_inst *sdi)
+{
+	const struct dev_context *devc = sdi->priv;
+
+	return (devc->profile->mem_depth / enabled_channel_count(sdi))
+		& ~DSL_SAMPLES_ALIGN;
+}
+
+/* Get the number of samples to capture before the trigger. */
+SR_PRIV uint32_t dslogic_trigger_point(const struct sr_dev_inst *sdi)
+{
+	const struct dev_context *devc = sdi->priv;
+	const uint64_t max_trigger_point = dslogic_channel_depth(sdi) *
+		(devc->continuous_mode ? 10 : DS_MAX_TRIG_PERCENT) / 100;
+	uint64_t trigger_point;
+
+	trigger_point = devc->capture_ratio * devc->limit_samples / 100;
+	trigger_point = MAX(trigger_point, DSLOGIC_ATOMIC_SAMPLES);
+	trigger_point = MIN(trigger_point, max_trigger_point);
+
+	return trigger_point & ~(DSLOGIC_ATOMIC_SAMPLES - 1);
+}
+
+/* Convert 16 bit words to the byte order of the device, in place. */
+SR_PRIV void dslogic_words_to_le(void *start, const void *end)
+{
+	uint8_t *p;
+	uint16_t word;
+
+	for (p = start; p < (const uint8_t *)end; p += sizeof(word)) {
+		memcpy(&word, p, sizeof(word));
+		WL16(p, word);
+	}
+}
+
+/*
+ * Get the comparator inputs for a channel. At 200/400 MHz each channel
+ * occupies 2/4 of the 16 inputs, a condition has to be set for all of them.
+ */
+SR_PRIV uint16_t dslogic_trigger_bits(const struct sr_dev_inst *sdi, int channel)
+{
+	const struct dev_context *devc = sdi->priv;
+
+	if (devc->cur_samplerate == DS_MAX_LOGIC_SAMPLERATE * 4)
+		return 0x1111 << channel;
+	if (devc->cur_samplerate == DS_MAX_LOGIC_SAMPLERATE * 2)
+		return 0x0101 << channel;
+	return 1 << channel;
 }
 
 /*
@@ -344,17 +396,12 @@ static bool set_trigger(const struct sr_dev_inst *sdi, struct fpga_config *cfg)
 	struct sr_trigger *trigger;
 	struct sr_trigger_stage *stage;
 	struct sr_trigger_match *match;
-	struct dev_context *devc;
 	const GSList *l, *m;
 	const unsigned int num_enabled_channels = enabled_channel_count(sdi);
-	int num_trigger_stages = 0;
 
 	int channelbit, i = 0;
-	uint32_t trigger_point;
 
-	devc = sdi->priv;
-
-	cfg->ch_en = enabled_channel_mask(sdi);
+	WL16(&cfg->ch_en, enabled_channel_mask(sdi));
 
 	for (i = 0; i < NUM_TRIGGER_STAGES; i++) {
 		cfg->trig_mask0[i] = 0xffff;
@@ -368,64 +415,55 @@ static bool set_trigger(const struct sr_dev_inst *sdi, struct fpga_config *cfg)
 		cfg->trig_count[i] = 0;
 	}
 
-	trigger_point = (devc->capture_ratio * devc->limit_samples) / 100;
-	if (trigger_point < DSLOGIC_ATOMIC_SAMPLES)
-		trigger_point = DSLOGIC_ATOMIC_SAMPLES;
-	const uint32_t mem_depth = devc->profile->mem_depth;
-	const uint32_t max_trigger_point = devc->continuous_mode ? ((mem_depth * 10) / 100) :
-		((mem_depth * DS_MAX_TRIG_PERCENT) / 100);
-	if (trigger_point > max_trigger_point)
-		trigger_point = max_trigger_point;
-	cfg->trig_pos = trigger_point & ~(DSLOGIC_ATOMIC_SAMPLES - 1);
+	WL32(&cfg->trig_pos, dslogic_trigger_point(sdi));
 
 	if (!(trigger = sr_session_trigger_get(sdi->session))) {
 		sr_dbg("No session trigger found");
 		return false;
 	}
 
-	for (l = trigger->stages; l; l = l->next) {
+	for (l = trigger->stages, i = 0; l; l = l->next, i++) {
 		stage = l->data;
-		num_trigger_stages++;
 		for (m = stage->matches; m; m = m->next) {
 			match = m->data;
 			if (!match->channel->enabled)
 				/* Ignore disabled channels with a trigger. */
 				continue;
-			channelbit = 1 << (match->channel->index);
+			channelbit = dslogic_trigger_bits(sdi, match->channel->index);
 			/* Simple trigger support (event). */
 			if (match->match == SR_TRIGGER_ONE) {
-				cfg->trig_mask0[0] &= ~channelbit;
-				cfg->trig_mask1[0] &= ~channelbit;
-				cfg->trig_value0[0] |= channelbit;
-				cfg->trig_value1[0] |= channelbit;
+				cfg->trig_mask0[i] &= ~channelbit;
+				cfg->trig_mask1[i] &= ~channelbit;
+				cfg->trig_value0[i] |= channelbit;
+				cfg->trig_value1[i] |= channelbit;
 			} else if (match->match == SR_TRIGGER_ZERO) {
-				cfg->trig_mask0[0] &= ~channelbit;
-				cfg->trig_mask1[0] &= ~channelbit;
+				cfg->trig_mask0[i] &= ~channelbit;
+				cfg->trig_mask1[i] &= ~channelbit;
 			} else if (match->match == SR_TRIGGER_FALLING) {
-				cfg->trig_mask0[0] &= ~channelbit;
-				cfg->trig_mask1[0] &= ~channelbit;
-				cfg->trig_edge0[0] |= channelbit;
-				cfg->trig_edge1[0] |= channelbit;
+				cfg->trig_mask0[i] &= ~channelbit;
+				cfg->trig_mask1[i] &= ~channelbit;
+				cfg->trig_edge0[i] |= channelbit;
+				cfg->trig_edge1[i] |= channelbit;
 			} else if (match->match == SR_TRIGGER_RISING) {
-				cfg->trig_mask0[0] &= ~channelbit;
-				cfg->trig_mask1[0] &= ~channelbit;
-				cfg->trig_value0[0] |= channelbit;
-				cfg->trig_value1[0] |= channelbit;
-				cfg->trig_edge0[0] |= channelbit;
-				cfg->trig_edge1[0] |= channelbit;
+				cfg->trig_mask0[i] &= ~channelbit;
+				cfg->trig_mask1[i] &= ~channelbit;
+				cfg->trig_value0[i] |= channelbit;
+				cfg->trig_value1[i] |= channelbit;
+				cfg->trig_edge0[i] |= channelbit;
+				cfg->trig_edge1[i] |= channelbit;
 			} else if (match->match == SR_TRIGGER_EDGE) {
-				cfg->trig_edge0[0] |= channelbit;
-				cfg->trig_edge1[0] |= channelbit;
+				cfg->trig_edge0[i] |= channelbit;
+				cfg->trig_edge1[i] |= channelbit;
 			}
 		}
 	}
 
-	cfg->trig_glb = (num_enabled_channels << 4) | (num_trigger_stages - 1);
+	WL16(&cfg->trig_glb, (num_enabled_channels << 4) | (i - 1));
 
-	return num_trigger_stages != 0;
+	return i != 0;
 }
 
-static int fpga_configure(const struct sr_dev_inst *sdi)
+SR_PRIV int fpga_configure(const struct sr_dev_inst *sdi)
 {
 	const struct dev_context *const devc = sdi->priv;
 	const struct sr_usb_dev_inst *const usb = sdi->conn;
@@ -464,6 +502,7 @@ static int fpga_configure(const struct sr_dev_inst *sdi)
 
 	if (set_trigger(sdi, &cfg))
 		mode |= DS_MODE_TRIG_EN;
+	dslogic_words_to_le(cfg.trig_mask0, cfg.trig_count);
 
 	if (devc->mode == DS_OP_INTERNAL_TEST)
 		mode |= DS_MODE_INT_TEST;
@@ -601,29 +640,65 @@ SR_PRIV int dslogic_dev_open(struct sr_dev_inst *sdi, struct sr_dev_driver *di)
 			}
 		}
 
-		ret = command_get_fw_version(usb->devhdl, &vi);
-		if (ret != SR_OK) {
-			sr_err("Failed to get firmware version.");
-			break;
-		}
-
-		ret = command_get_revid_version(sdi, &revid);
-		if (ret != SR_OK) {
-			sr_err("Failed to get REVID.");
-			break;
-		}
-
 		/*
-		 * Changes in major version mean incompatible/API changes, so
-		 * bail out if we encounter an incompatible version.
-		 * Different minor versions are OK, they should be compatible.
+		 * The V1 firmware-version probe uses bRequest 0xb0, which
+		 * collides with the V2 envelope opcode CMD_CTL_WR. Only run
+		 * the V1 probe + version check for V1 devices.
 		 */
-		if (vi.major != DSLOGIC_REQUIRED_VERSION_MAJOR) {
-			sr_err("Expected firmware version %d.x, "
-			       "got %d.%d.", DSLOGIC_REQUIRED_VERSION_MAJOR,
-			       vi.major, vi.minor);
-			ret = SR_ERR;
-			break;
+		if (devc->profile->protocol_version == DSL_PROTO_V1) {
+			ret = command_get_fw_version(usb->devhdl, &vi);
+			if (ret != SR_OK) {
+				sr_err("Failed to get firmware version.");
+				break;
+			}
+
+			ret = command_get_revid_version(sdi, &revid);
+			if (ret != SR_OK) {
+				sr_err("Failed to get REVID.");
+				break;
+			}
+
+			/*
+			 * Changes in major version mean incompatible/API changes,
+			 * so bail out if we encounter an incompatible version.
+			 * Different minor versions are OK, they should be compatible.
+			 */
+			if (vi.major != DSLOGIC_REQUIRED_VERSION_MAJOR) {
+				sr_err("Expected firmware version %d.x, "
+				       "got %d.%d.", DSLOGIC_REQUIRED_VERSION_MAJOR,
+				       vi.major, vi.minor);
+				ret = SR_ERR;
+				break;
+			}
+		} else {
+			/*
+			 * V2 hello reads - DSView's hw_dev_open starts with
+			 * DSL_CTL_FW_VERSION read (dsl.c) and dsl_dev_open
+			 * follows with a DSL_CTL_HW_STATUS read (dsl.c).
+			 * These appear to prime the firmware's state machine; without
+			 * them, later HW_STATUS reads in the arm path stall. We
+			 * don't validate the values - just perform the reads.
+			 */
+			{
+				uint8_t v2_fw_ver[2] = {0, 0};
+				uint8_t v2_hw_status = 0;
+				struct ctl_rd_cmd v2_rd;
+
+				v2_rd.header.dest = DSL_CTL_FW_VERSION;
+				v2_rd.header.offset = 0;
+				v2_rd.header.size = 2;
+				v2_rd.data = v2_fw_ver;
+				if (command_ctl_rd_v2(usb->devhdl, v2_rd) == SR_OK)
+					sr_info("V2 firmware version: %u.%u",
+						v2_fw_ver[0], v2_fw_ver[1]);
+
+				v2_rd.header.dest = DSL_CTL_HW_STATUS;
+				v2_rd.header.offset = 0;
+				v2_rd.header.size = 1;
+				v2_rd.data = &v2_hw_status;
+				if (command_ctl_rd_v2(usb->devhdl, v2_rd) == SR_OK)
+					sr_dbg("V2 HW_STATUS: 0x%02x", v2_hw_status);
+			}
 		}
 
 		sr_info("Opened device on %d.%d (logical) / %s (physical), "
@@ -656,6 +731,8 @@ SR_PRIV struct dev_context *dslogic_dev_new(void)
 	devc->capture_ratio = 0;
 	devc->continuous_mode = FALSE;
 	devc->clock_edge = DS_EDGE_RISING;
+	/* DSLogic Plus default: 16 channels, buffered, max 100 MHz. */
+	devc->ch_mode_id = dslogic_plus_channel_mode_default()->id;
 
 	return devc;
 }
@@ -684,7 +761,9 @@ static void finish_acquisition(struct sr_dev_inst *sdi)
 
 	devc->num_transfers = 0;
 	g_free(devc->transfers);
+	devc->transfers = NULL;
 	g_free(devc->deinterleave_buffer);
+	devc->deinterleave_buffer = NULL;
 }
 
 static void free_transfer(struct libusb_transfer *transfer)
@@ -727,23 +806,24 @@ static void resubmit_transfer(struct libusb_transfer *transfer)
 static void deinterleave_buffer(const uint8_t *src, size_t length,
 	uint16_t *dst_ptr, size_t channel_count, uint16_t channel_mask)
 {
+	uint8_t channels[NUM_CHANNELS];
 	uint16_t sample;
+	size_t i = 0;
+
+	/* Checking the mask for each sample is too slow for high channels. */
+	for (unsigned int channel = 0; channel != NUM_CHANNELS; channel++) {
+		if (channel_mask & (1 << channel))
+			channels[i++] = channel;
+	}
 
 	for (const uint64_t *src_ptr = (uint64_t*)src;
 		src_ptr < (uint64_t*)(src + length);
 		src_ptr += channel_count) {
 		for (int bit = 0; bit != 64; bit++) {
-			const uint64_t *word_ptr = src_ptr;
 			sample = 0;
-			for (unsigned int channel = 0; channel != 16;
-				channel++) {
-				const uint16_t m = channel_mask >> channel;
-				if (!m)
-					break;
-				if ((m & 1) && ((*word_ptr++ >> bit) & UINT64_C(1)))
-					sample |= 1 << channel;
-			}
-			*dst_ptr++ = sample;
+			for (i = 0; i != channel_count; i++)
+				sample |= ((GUINT64_FROM_LE(src_ptr[i]) >> bit) & 1) << channels[i];
+			*dst_ptr++ = GUINT16_TO_LE(sample);
 		}
 	}
 }
@@ -823,9 +903,18 @@ static void LIBUSB_CALL receive_transfer(struct libusb_transfer *transfer)
 		devc->empty_transfer_count = 0;
 	}
 
-	if (!devc->limit_samples || devc->sent_samples < devc->limit_samples) {
-		if (devc->limit_samples && devc->sent_samples + cur_sample_count > devc->limit_samples)
-			num_samples = devc->limit_samples - devc->sent_samples;
+	/*
+	 * The acquisition-stop budget is actual_samples (= limit_samples for
+	 * normal captures, possibly less under RLE). Falls back to limit_samples
+	 * if the trigger-position header has not arrived yet (actual_samples
+	 * still zero from dslogic_acquisition_start).
+	 */
+	const uint64_t budget = devc->actual_samples
+		? devc->actual_samples : devc->limit_samples;
+
+	if (!budget || devc->sent_samples < budget) {
+		if (budget && devc->sent_samples + cur_sample_count > budget)
+			num_samples = budget - devc->sent_samples;
 		else
 			num_samples = cur_sample_count;
 
@@ -867,7 +956,7 @@ static void LIBUSB_CALL receive_transfer(struct libusb_transfer *transfer)
 		}
 	}
 
-	if (devc->limit_samples && devc->sent_samples >= devc->limit_samples) {
+	if (budget && devc->sent_samples >= budget) {
 		abort_acquisition(devc);
 		free_transfer(transfer);
 	} else
@@ -967,7 +1056,6 @@ static int start_transfers(const struct sr_dev_inst *sdi)
 		(size / (channel_count * DSLOGIC_ATOMIC_BYTES)) * sizeof(uint16_t));
 	if (!devc->deinterleave_buffer) {
 		sr_err("Deinterleave buffer malloc failed.");
-		g_free(devc->deinterleave_buffer);
 		return SR_ERR_MALLOC;
 	}
 
@@ -1001,29 +1089,91 @@ static int start_transfers(const struct sr_dev_inst *sdi)
 
 static void LIBUSB_CALL trigger_receive(struct libusb_transfer *transfer)
 {
-	const struct sr_dev_inst *sdi;
+	struct sr_dev_inst *sdi;
 	struct dslogic_trigger_pos *tpos;
 	struct dev_context *devc;
 
 	sdi = transfer->user_data;
 	devc = sdi->priv;
-	if (transfer->status == LIBUSB_TRANSFER_CANCELLED) {
-		sr_dbg("Trigger transfer canceled.");
+	if (devc->acq_aborted || transfer->status != LIBUSB_TRANSFER_COMPLETED
+			|| transfer->actual_length != sizeof(struct dslogic_trigger_pos)) {
+		if (devc->acq_aborted || transfer->status == LIBUSB_TRANSFER_CANCELLED)
+			sr_dbg("Trigger transfer canceled.");
+		else
+			sr_err("Trigger transfer failed: status %d, %d bytes.",
+				transfer->status, transfer->actual_length);
 		/* Terminate session. */
-		std_session_send_df_end(sdi);
-		usb_source_remove(sdi->session, devc->ctx);
-		devc->num_transfers = 0;
-		g_free(devc->transfers);
-	} else if (transfer->status == LIBUSB_TRANSFER_COMPLETED
-			&& transfer->actual_length == sizeof(struct dslogic_trigger_pos)) {
+		finish_acquisition(sdi);
+		g_free(transfer->buffer);
+	} else {
 		tpos = (struct dslogic_trigger_pos *)transfer->buffer;
+		tpos->real_pos = GUINT32_FROM_LE(tpos->real_pos);
+		tpos->ram_saddr = GUINT32_FROM_LE(tpos->ram_saddr);
+		tpos->remain_cnt_l = GUINT32_FROM_LE(tpos->remain_cnt_l);
+		tpos->remain_cnt_h = GUINT32_FROM_LE(tpos->remain_cnt_h);
 		sr_info("tpos real_pos %d ram_saddr %d cnt_h %d cnt_l %d", tpos->real_pos,
 			tpos->ram_saddr, tpos->remain_cnt_h, tpos->remain_cnt_l);
 		devc->trigger_pos = tpos->real_pos;
+		{
+			/*
+			 * In buffered (one-shot) mode with RLE the FPGA may have
+			 * captured fewer samples than requested (compressed buffer
+			 * exhausted). remain_cnt tells us by how much. Without this
+			 * adjustment the acquisition never reaches sent_samples >=
+			 * limit_samples and hangs. Matches DSView dsl.c
+			 * receive_header.
+			 *
+			 * In streaming (continuous) mode remain_cnt is an in-flight
+			 * "samples-remaining-to-send" counter that updates as the
+			 * FPGA streams; subtracting it from limit_samples gives a
+			 * meaningless tiny number that would stop the acquisition
+			 * almost immediately. Skip the shortening entirely for
+			 * streaming and let limit_samples be the stop budget.
+			 */
+			if (!devc->continuous_mode) {
+				uint64_t remain = ((uint64_t)tpos->remain_cnt_h << 32)
+					| (uint64_t)tpos->remain_cnt_l;
+				uint64_t captured = devc->armed_samples;
+				if (remain < captured)
+					captured -= remain;
+				/* The last, incomplete block is invalid. */
+				if (remain && devc->profile->protocol_version == DSL_PROTO_V2)
+					captured &= ~DSL_SAMPLES_ALIGN;
+				devc->actual_samples = MIN(captured, devc->limit_samples);
+				if (devc->actual_samples != devc->limit_samples)
+					sr_warn("Device memory is full, captured %" PRIu64 " of %" PRIu64 " samples.",
+						devc->actual_samples, devc->limit_samples);
+			} else {
+				devc->actual_samples = devc->limit_samples;
+			}
+		}
 		g_free(tpos);
-		start_transfers(sdi);
+		/* If transfers are pending, the last one ends the session. */
+		if (start_transfers(sdi) != SR_OK && devc->submitted_transfers == 0)
+			finish_acquisition(sdi);
 	}
 	libusb_free_transfer(transfer);
+}
+
+static int check_trigger(const struct sr_dev_inst *sdi)
+{
+	const struct dev_context *devc = sdi->priv;
+	const struct sr_trigger *trigger = sr_session_trigger_get(sdi->session);
+	const unsigned int num_stages =
+		trigger ? g_slist_length(trigger->stages) : 0;
+
+	if (num_stages > NUM_TRIGGER_STAGES) {
+		sr_err("Only %d trigger stages are supported.",
+			NUM_TRIGGER_STAGES);
+		return SR_ERR_ARG;
+	}
+	/* DSView doesn't allow this either. */
+	if (devc->continuous_mode && num_stages > 1) {
+		sr_err("Only one trigger stage is supported in continuous mode.");
+		return SR_ERR_ARG;
+	}
+
+	return SR_OK;
 }
 
 SR_PRIV int dslogic_acquisition_start(const struct sr_dev_inst *sdi)
@@ -1043,20 +1193,29 @@ SR_PRIV int dslogic_acquisition_start(const struct sr_dev_inst *sdi)
 	devc = sdi->priv;
 	usb = sdi->conn;
 
+	if ((ret = check_trigger(sdi)) != SR_OK)
+		return ret;
+	if ((ret = devc->ops->check_config(sdi)) != SR_OK)
+		return ret;
+
 	devc->ctx = drvc->sr_ctx;
 	devc->sent_samples = 0;
+	devc->actual_samples = 0;
+	devc->armed_samples = devc->limit_samples;
 	devc->empty_transfer_count = 0;
 	devc->acq_aborted = FALSE;
 
 	usb_source_add(sdi->session, devc->ctx, timeout, receive_data, drvc);
 
-	if ((ret = command_stop_acquisition(sdi)) != SR_OK)
+	/* Stop any prior acquisition, then arm and start. Matches DSView's order
+	 * at dslogic.c (STOP -> arm -> START). */
+	if ((ret = devc->ops->acquisition_stop(sdi)) != SR_OK)
 		return ret;
 
-	if ((ret = fpga_configure(sdi)) != SR_OK)
+	if ((ret = devc->ops->fpga_config(sdi)) != SR_OK)
 		return ret;
 
-	if ((ret = command_start_acquisition(sdi)) != SR_OK)
+	if ((ret = devc->ops->acquisition_start(sdi)) != SR_OK)
 		return ret;
 
 	sr_dbg("Getting trigger.");
@@ -1086,7 +1245,9 @@ SR_PRIV int dslogic_acquisition_start(const struct sr_dev_inst *sdi)
 
 SR_PRIV int dslogic_acquisition_stop(struct sr_dev_inst *sdi)
 {
-	command_stop_acquisition(sdi);
+	struct dev_context *devc = sdi->priv;
+
+	devc->ops->acquisition_stop(sdi);
 	abort_acquisition(sdi->priv);
 	return SR_OK;
 }
