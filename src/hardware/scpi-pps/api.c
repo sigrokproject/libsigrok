@@ -501,6 +501,10 @@ static int config_get(uint32_t key, GVariant **data,
 	}
 	g_free(channel_group_name);
 
+	/* Without an answer there is no data to look at. */
+	if (ret != SR_OK)
+		return ret;
+
 	/*
 	 * Handle special cases
 	 */
