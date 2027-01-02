@@ -280,18 +280,20 @@ SR_PRIV void fx2lafw_abort_acquisition(struct dev_context *devc)
 	}
 }
 
-static void finish_acquisition(struct sr_dev_inst *sdi)
+static void finish_acquisition(const struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc;
 
 	devc = sdi->priv;
 
-	std_session_send_df_end(sdi);
+	if (devc->header_sent)
+		std_session_send_df_end(sdi);
 
 	usb_source_remove(sdi->session, devc->ctx);
 
 	devc->num_transfers = 0;
 	g_free(devc->transfers);
+	devc->transfers = NULL;
 
 	/* Free the deinterlace buffers if we had them. */
 	if (g_slist_length(devc->enabled_analog_channels) > 0) {
@@ -655,7 +657,6 @@ static int start_transfers(const struct sr_dev_inst *sdi)
 			return SR_ERR_MALLOC;
 		devc->trigger_fired = FALSE;
 	} else {
-		std_session_send_df_frame_begin(sdi);
 		devc->trigger_fired = TRUE;
 	}
 
@@ -678,6 +679,10 @@ static int start_transfers(const struct sr_dev_inst *sdi)
 			return SR_ERR_MALLOC;
 		}
 		transfer = libusb_alloc_transfer(0);
+		if (!transfer) {
+			g_free(buf);
+			return SR_ERR_MALLOC;
+		}
 		libusb_fill_bulk_transfer(transfer, usb->devhdl,
 				2 | LIBUSB_ENDPOINT_IN, buf, size,
 				receive_transfer, (void *)sdi, timeout);
@@ -687,7 +692,6 @@ static int start_transfers(const struct sr_dev_inst *sdi)
 			       libusb_error_name(ret));
 			libusb_free_transfer(transfer);
 			g_free(buf);
-			fx2lafw_abort_acquisition(devc);
 			return SR_ERR;
 		}
 		devc->transfers[i] = transfer;
@@ -704,9 +708,42 @@ static int start_transfers(const struct sr_dev_inst *sdi)
 	else
 		devc->send_data_proc = la_send_data_proc;
 
+	devc->header_sent = TRUE;
 	std_session_send_df_header(sdi);
+	if (devc->trigger_fired)
+		std_session_send_df_frame_begin(sdi);
 
 	return SR_OK;
+}
+
+/*
+ * The session loop won't run after a failed start. Give cancelled
+ * transfers a chance to complete before the caller retries. Only the
+ * callbacks may release submitted transfers, even on timeout.
+ */
+static void cancel_startup_transfers(struct dev_context *devc)
+{
+	struct timeval tv;
+	gint64 deadline, remaining;
+	int ret;
+
+	fx2lafw_abort_acquisition(devc);
+	deadline = g_get_monotonic_time() + get_timeout(devc) * 1000;
+	while (devc->submitted_transfers) {
+		remaining = deadline - g_get_monotonic_time();
+		if (remaining <= 0) {
+			sr_err("Timed out cancelling USB transfers.");
+			break;
+		}
+		tv.tv_sec = remaining / G_USEC_PER_SEC;
+		tv.tv_usec = remaining % G_USEC_PER_SEC;
+		ret = libusb_handle_events_timeout(devc->ctx->libusb_ctx, &tv);
+		if (ret < 0 && ret != LIBUSB_ERROR_INTERRUPTED) {
+			sr_err("Failed to drain USB transfers: %s.",
+				libusb_error_name(ret));
+			break;
+		}
+	}
 }
 
 SR_PRIV int fx2lafw_start_acquisition(const struct sr_dev_inst *sdi)
@@ -721,6 +758,10 @@ SR_PRIV int fx2lafw_start_acquisition(const struct sr_dev_inst *sdi)
 	drvc = di->context;
 	devc = sdi->priv;
 
+	if (devc->submitted_transfers)
+		return SR_ERR;
+
+	devc->header_sent = FALSE;
 	devc->ctx = drvc->sr_ctx;
 	devc->num_frames = 0;
 	devc->sent_samples = 0;
@@ -733,7 +774,9 @@ SR_PRIV int fx2lafw_start_acquisition(const struct sr_dev_inst *sdi)
 	}
 
 	timeout = get_timeout(devc);
-	usb_source_add(sdi->session, devc->ctx, timeout, receive_data, drvc);
+	ret = usb_source_add(sdi->session, devc->ctx, timeout, receive_data, drvc);
+	if (ret != SR_OK)
+		return ret;
 
 	size = get_buffer_size(devc);
 	/* Prepare for analog sampling. */
@@ -742,12 +785,25 @@ SR_PRIV int fx2lafw_start_acquisition(const struct sr_dev_inst *sdi)
 		devc->logic_buffer = g_try_malloc(size / 2);
 		devc->analog_buffer = g_try_malloc(
 			sizeof(float) * size / 2);
+		if (!devc->logic_buffer || !devc->analog_buffer) {
+			finish_acquisition(sdi);
+			return SR_ERR_MALLOC;
+		}
 	}
-	start_transfers(sdi);
-	if ((ret = command_start_acquisition(sdi)) != SR_OK) {
-		fx2lafw_abort_acquisition(devc);
+
+	ret = start_transfers(sdi);
+	if (ret != SR_OK) {
+		/* With no pending callback, we own the cleanup. */
+		if (!devc->submitted_transfers)
+			finish_acquisition(sdi);
+		else
+			cancel_startup_transfers(devc);
 		return ret;
 	}
 
-	return SR_OK;
+	ret = command_start_acquisition(sdi);
+	if (ret != SR_OK)
+		cancel_startup_transfers(devc);
+
+	return ret;
 }
