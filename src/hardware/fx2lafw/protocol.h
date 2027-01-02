@@ -109,6 +109,7 @@ struct dev_context {
 
 	gboolean trigger_fired;
 	gboolean acq_aborted;
+	gboolean header_sent;
 	gboolean sample_wide;
 	struct soft_trigger_logic *stl;
 
